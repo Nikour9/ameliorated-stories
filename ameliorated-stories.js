@@ -1,11 +1,15 @@
 // ==UserScript==
 // @name         IG Story Watchlist Add-on (for Instagram Ameliorated)
 // @namespace    local.ig.story.watchlist.addon
-// @version      1.1
+// @version      1.3
 // @description  Lightweight, passive Story Watchlist notifier designed for auto-updating Instagram Ameliorated (Mobile) on Vivaldi Android.
-// @match        *://*.instagram.com/*
+// @match        *://www.instagram.com/*
+// @match        *://instagram.com/*
+// @match        *://m.instagram.com/*
 // @grant        none
 // @run-at       document-start
+// @inject-into  page
+// @noframes
 // ==/UserScript==
 
 (function () {
@@ -22,12 +26,21 @@
 
   const CHECK_FLAG_KEY = "ig_story_addon_check";
   const STATE_KEY = "ig_story_addon_state";
-  const CHECK_WINDOW_MS = 15000;      // Max redirect-bypass window for one manual check
-  const NO_TRAY_TIMEOUT_MS = 9000;    // Fallback bounce if no story JSON appears
-  const DIRECT_SETTLE_MS = 800;       // Wait briefly after full reels_tray arrives
-  const FALLBACK_SETTLE_MS = 2500;    // Wait longer if only lone story nodes appeared
-  const MAX_PAYLOAD_CHARS = 10000000; // Guard phone RAM against unexpected huge blobs
+  const COOLDOWN_KEY = "ig_story_addon_last_check";
+  const CHECK_WINDOW_MS = 15000;         // Max redirect-bypass window for one manual check
+  const CHECK_COOLDOWN_MS = 30000;       // Cooldown between manual checks to prevent bursty reloads
+  const NO_TRAY_TIMEOUT_MS = 9000;       // Fallback bounce if no story JSON appears
+  const DIRECT_SETTLE_MS = 800;          // Wait briefly after full reels_tray arrives
+  const FALLBACK_SETTLE_MS = 2500;       // Wait longer if only lone story nodes appeared
+  const RETURN_GIVE_UP_MS = 6000;        // Hint manual return if replace() hasn't completed
+  const START_RESET_MS = 5000;           // Re-enable button if navigation to Home fails to unload
+  const HEADER_MOUNT_TIMEOUT_MS = 15000; // Stop temporary header observer after 15s
+  const MAX_HEADER_REMOUNTS = 5;         // Stop fighting React if header strips widget repeatedly
+  const MAX_PAYLOAD_CHARS = 10000000;    // Guard phone RAM against unexpected huge blobs
   const MAX_WALK_DEPTH = 30;
+  const MAX_WALK_NODES = 15000;          // Guard main thread against wide flat JSON arrays
+  const PANEL_WIDTH_PX = 290;
+  const VIEWPORT_MARGIN_PX = 10;
 
   const WATCH_SET = new Set(
     WATCHLIST.map((u) => u.trim().replace(/^@/, "").toLowerCase()).filter(Boolean)
@@ -36,16 +49,20 @@
   const INSPECT_URL_RE = /graphql|reels_tray|\/feed\//i;
   const SKIP_URL_RE = /\/logging|falco|\/ajax\/bz|\/direct_v2\//i;
 
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const WRAP_ID = "ig-story-notifier-wrap";
+  const PANEL_ID = "ig-story-notifier-panel";
+
   // --- HELPERS ---
   const isHomePath = () => {
     const p = window.location.pathname;
     return p === "/" || p === "";
   };
 
-  const isInboxPath = () => {
-    const p = window.location.pathname;
-    return p === "/direct/inbox/" || p === "/direct/inbox";
-  };
+  const isInboxPathname = (pathname) =>
+    pathname === "/direct/inbox/" || pathname === "/direct/inbox";
+
+  const isInboxPath = () => isInboxPathname(window.location.pathname);
 
   const toMs = (t) => (t > 1e12 ? t : t * 1000);
 
@@ -64,6 +81,15 @@
       return JSON.parse(sessionStorage.getItem(CHECK_FLAG_KEY) || "null");
     } catch {
       return null;
+    }
+  };
+
+  const writeCheckFlag = (obj) => {
+    try {
+      sessionStorage.setItem(CHECK_FLAG_KEY, JSON.stringify(obj));
+      return sessionStorage.getItem(CHECK_FLAG_KEY) !== null;
+    } catch {
+      return false;
     }
   };
 
@@ -87,6 +113,28 @@
     } catch {}
   };
 
+  const recordCheckStart = () => {
+    try {
+      localStorage.setItem(COOLDOWN_KEY, String(Date.now()));
+    } catch {}
+  };
+
+  const clearCheckStart = () => {
+    try {
+      localStorage.removeItem(COOLDOWN_KEY);
+    } catch {}
+  };
+
+  const getRemainingCooldownMs = () => {
+    try {
+      const last = Number(localStorage.getItem(COOLDOWN_KEY)) || 0;
+      if (!last) return 0;
+      return Math.min(CHECK_COOLDOWN_MS, Math.max(0, last + CHECK_COOLDOWN_MS - Date.now()));
+    } catch {
+      return 0;
+    }
+  };
+
   const formatAgo = (tsMs) => {
     const mins = Math.max(0, Math.round((Date.now() - tsMs) / 60000));
     if (mins < 1) return "just now";
@@ -105,6 +153,51 @@
         USERNAME_RE.test(item.username) &&
         WATCH_SET.has(item.username.toLowerCase())
     );
+  };
+
+  const findNewMessageAnchor = () => {
+    const links = document.querySelectorAll(
+      'a[href="/direct/new/"][role="link"], a[href="/direct/new/"]'
+    );
+    let fallback = null;
+    for (const link of links) {
+      if (!link.parentElement || link.closest('[hidden], [aria-hidden="true"]')) continue;
+      const rect = link.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        const linkWrap = link.parentElement;
+        const actionsRow = linkWrap.parentElement || linkWrap;
+        const insertBefore = actionsRow === linkWrap ? link : linkWrap;
+        return { actionsRow, insertBefore };
+      }
+      if (!fallback) fallback = link;
+    }
+    if (!fallback) return null;
+    const linkWrap = fallback.parentElement;
+    const actionsRow = linkWrap.parentElement || linkWrap;
+    const insertBefore = actionsRow === linkWrap ? fallback : linkWrap;
+    return { actionsRow, insertBefore };
+  };
+
+  const createSvgIcon = (size, shapes) => {
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("width", String(size));
+    svg.setAttribute("height", String(size));
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    svg.style.display = "block";
+    for (const [tag, attrs] of shapes) {
+      const el = document.createElementNS(SVG_NS, tag);
+      for (const [k, v] of Object.entries(attrs)) {
+        el.setAttribute(k, v);
+      }
+      svg.appendChild(el);
+    }
+    return svg;
   };
 
   // --- STARTUP STATE ---
@@ -129,37 +222,100 @@
   let hasDirectTray = false;
   let settleTimer = null;
   let timeoutTimer = null;
+  let returnGiveUpTimer = null;
+  let startResetTimer = null;
   let activeObserver = null;
+  let headerObserver = null;
+  let observedHeaderRow = null;
+  let headerRemountCount = 0;
+  let mountObserver = null;
+  let mountTimeout = null;
+  let mountRafId = null;
+  let mountFailed = false;
+  let wasInboxRoute = false;
   let startingCheck = false;
+  let shieldEl = null;
+  let shieldSubEl = null;
+
   let origFetch = null;
+  let patchedFetch = null;
   let origXhrOpen = null;
+  let patchedXhrOpen = null;
   let origXhrSend = null;
+  let patchedXhrSend = null;
+  const xhrUrls = new WeakMap();
   const collectedTray = new Map();
   const scannedScripts = new WeakSet();
 
-  const restoreNetworkHooks = () => {
-    if (origFetch) {
-      window.fetch = origFetch;
-      origFetch = null;
-    }
-    if (origXhrOpen) {
-      XMLHttpRequest.prototype.open = origXhrOpen;
-      origXhrOpen = null;
-    }
-    if (origXhrSend) {
-      XMLHttpRequest.prototype.send = origXhrSend;
-      origXhrSend = null;
+  // Panel state (mounted on document.body so header overflow never clips it)
+  let panelOpen = false;
+  let panelEl = null;
+  let panelAnchorBtn = null;
+  let currentWrapEl = null;
+
+  const clearReturnTimers = () => {
+    clearTimeout(returnGiveUpTimer);
+    returnGiveUpTimer = null;
+  };
+
+  const setShieldStatus = (text) => {
+    if (shieldSubEl && shieldSubEl.isConnected) {
+      shieldSubEl.textContent = text;
     }
   };
 
-  // --- NAVIGATION API GUARD (only blocks exact redirects to INBOX_URL during check) ---
+  const navigateToInbox = (useAssign = false) => {
+    if (isInboxPath()) return;
+    try {
+      if (useAssign) {
+        window.location.assign(INBOX_URL);
+      } else {
+        window.location.replace(INBOX_URL);
+      }
+    } catch {
+      try {
+        window.location.href = INBOX_URL;
+      } catch {}
+    }
+  };
+
+  const returnToInbox = () => {
+    if (isInboxPath()) return;
+    setShieldStatus("Returning to DMs…");
+    clearReturnTimers();
+    navigateToInbox(false);
+
+    returnGiveUpTimer = setTimeout(() => {
+      if (!isInboxPath()) {
+        setShieldStatus("Still loading or auto-return stalled — tap Back to DMs below");
+      }
+    }, RETURN_GIVE_UP_MS);
+  };
+
+  const restoreNetworkHooks = () => {
+    // Only unwrap if nothing else chained on top; keep orig* intact for chained pass-through
+    if (patchedFetch && window.fetch === patchedFetch) {
+      window.fetch = origFetch;
+      patchedFetch = null;
+    }
+    if (patchedXhrOpen && XMLHttpRequest.prototype.open === patchedXhrOpen) {
+      XMLHttpRequest.prototype.open = origXhrOpen;
+      patchedXhrOpen = null;
+    }
+    if (patchedXhrSend && XMLHttpRequest.prototype.send === patchedXhrSend) {
+      XMLHttpRequest.prototype.send = origXhrSend;
+      patchedXhrSend = null;
+    }
+  };
+
+  // --- NAVIGATION API GUARD (blocks redirects to /direct/inbox during manual check) ---
   const onNavigate = (event) => {
     if (!checkingNow || allowReturn || !event.cancelable) return;
-    if (event.navigationType !== "replace") return;
+    if (event.navigationType !== "replace" && event.navigationType !== "push") return;
 
     try {
       const dest = new URL(event.destination.url);
-      if (dest.href === INBOX_URL) {
+      if (dest.origin === window.location.origin && isInboxPathname(dest.pathname)) {
         event.preventDefault();
       }
     } catch {}
@@ -191,6 +347,7 @@
       for (const entry of collectedTray.values()) {
         if (
           entry.latest > 0 &&
+          entry.seen !== null &&
           entry.latest > entry.seen &&
           WATCH_SET.has(entry.username.toLowerCase())
         ) {
@@ -213,47 +370,90 @@
       });
     }
 
-    if (!isInboxPath()) {
-      window.location.replace(INBOX_URL);
-    }
+    returnToInbox();
   };
 
   const setCheckButtonsBusy = (busy) => {
     document.querySelectorAll("[data-ig-story-check-btn]").forEach((btn) => {
       btn.disabled = busy;
-      btn.style.opacity = busy ? "0.6" : "1";
+      btn.style.opacity = busy ? "0.5" : "1";
     });
   };
 
   const startStoryCheck = () => {
     if (startingCheck) return;
+
     if (!window.navigation) {
+      const msg =
+        "This browser lacks the Navigation API, so the add-on can't pause Instagram Ameliorated's redirect.";
       saveState({
         checkedAt: Date.now(),
         status: "no_nav_api",
         trayCount: 0,
         unseen: [],
       });
-      ensureInboxWidget(true, true);
+      ensureInboxWidget(true, true, msg);
+      return;
+    }
+
+    const remaining = getRemainingCooldownMs();
+    if (remaining > 0) {
+      const secs = Math.ceil(remaining / 1000);
+      const notice = `Cooldown: wait ${secs}s before checking again.`;
+      if (panelAnchorBtn && panelAnchorBtn.isConnected) {
+        openPanel(panelAnchorBtn, notice);
+      } else {
+        ensureInboxWidget(false, true, notice);
+      }
+      return;
+    }
+
+    const flagSaved = writeCheckFlag({
+      until: Date.now() + CHECK_WINDOW_MS,
+      startedAt: Date.now(),
+      reloaded: false,
+    });
+    if (!flagSaved) {
+      const msg =
+        "sessionStorage is blocked, so the add-on can't safely pause the Home redirect.";
+      saveState({
+        checkedAt: Date.now(),
+        status: "storage_blocked",
+        trayCount: 0,
+        unseen: [],
+      });
+      ensureInboxWidget(true, true, msg);
       return;
     }
 
     startingCheck = true;
     setCheckButtonsBusy(true);
+    closePanel();
+    recordCheckStart();
+
+    clearTimeout(startResetTimer);
+    startResetTimer = setTimeout(() => {
+      startResetTimer = null;
+      startingCheck = false;
+      setCheckButtonsBusy(false);
+    }, START_RESET_MS);
+
     try {
-      sessionStorage.setItem(
-        CHECK_FLAG_KEY,
-        JSON.stringify({ until: Date.now() + CHECK_WINDOW_MS, startedAt: Date.now() })
-      );
-    } catch {}
-    window.location.href = HOME_URL;
+      window.location.href = HOME_URL;
+    } catch {
+      clearTimeout(startResetTimer);
+      startResetTimer = null;
+      startingCheck = false;
+      clearCheckFlag();
+      clearCheckStart();
+      setCheckButtonsBusy(false);
+    }
   };
 
   // --- PASSIVE STORY TRAY CAPTURE (active ONLY during manual check on "/") ---
   const updateShieldCount = () => {
-    const sub = document.getElementById("ig-story-shield-sub");
-    if (sub && collectedTray.size > 0) {
-      sub.textContent = `Scanned ${collectedTray.size} stories… returning to DMs`;
+    if (collectedTray.size > 0) {
+      setShieldStatus(`Scanned ${collectedTray.size} stories… returning to DMs`);
     }
   };
 
@@ -274,13 +474,16 @@
 
     const key = username.toLowerCase();
     const latest = Number(node.latest_reel_media) || 0;
-    const seen = Number(node.seen) || 0;
+    const hasSeen = Object.prototype.hasOwnProperty.call(node, "seen");
+    const seen = hasSeen ? Number(node.seen) || 0 : null;
     const muted = Boolean(node.muted);
 
     const prev = collectedTray.get(key);
     if (prev) {
       prev.latest = Math.max(prev.latest, latest);
-      prev.seen = Math.max(prev.seen, seen);
+      if (seen !== null) {
+        prev.seen = prev.seen === null ? seen : Math.max(prev.seen, seen);
+      }
       prev.muted = prev.muted || muted;
     } else {
       collectedTray.set(key, { username, latest, seen, muted });
@@ -290,13 +493,15 @@
     scheduleFinish(isDirectTray);
   };
 
-  const walkForTray = (node, visited, depth = 0) => {
+  const walkForTray = (node, budget, depth = 0) => {
     if (!node || typeof node !== "object" || depth > MAX_WALK_DEPTH) return;
-    if (visited.has(node)) return;
-    visited.add(node);
+    if (++budget.count > MAX_WALK_NODES) return;
 
     if (Array.isArray(node)) {
-      for (let i = 0; i < node.length; i++) walkForTray(node[i], visited, depth + 1);
+      for (let i = 0; i < node.length; i++) {
+        if (budget.count > MAX_WALK_NODES) return;
+        walkForTray(node[i], budget, depth + 1);
+      }
       return;
     }
 
@@ -320,31 +525,47 @@
       return;
     }
 
-    for (const k of Object.keys(node)) {
-      walkForTray(node[k], visited, depth + 1);
+    const keys = Object.keys(node);
+    for (let i = 0; i < keys.length; i++) {
+      if (budget.count > MAX_WALK_NODES) return;
+      walkForTray(node[keys[i]], budget, depth + 1);
     }
   };
 
   const processCandidateText = (rawText) => {
-    if (!checkingNow || checkFinished || !rawText) return;
-    if (rawText.length > MAX_PAYLOAD_CHARS) return;
-    if (!rawText.includes('"latest_reel_media"')) return;
+    if (!checkingNow || checkFinished || !rawText) return false;
+    if (rawText.length > MAX_PAYLOAD_CHARS) return true;
+    if (!rawText.includes('"latest_reel_media"')) return false;
 
     try {
       const cleaned = rawText.replace(/^\s*for\s*\(\s*;\s*;\s*\)\s*;\s*/, "");
       const parsed = JSON.parse(cleaned);
-      walkForTray(parsed, new WeakSet());
-    } catch {}
+      walkForTray(parsed, { count: 0 });
+      return true;
+    } catch {
+      return false;
+    }
   };
 
   const scanScriptElement = (el) => {
     if (!checkingNow || checkFinished || scannedScripts.has(el)) return;
-    scannedScripts.add(el);
-    processCandidateText(el.textContent);
+    const text = el.textContent;
+    if (!text) return;
+    if (processCandidateText(text)) {
+      scannedScripts.add(el);
+    }
   };
 
   const scanSubtreeForScripts = (root) => {
-    if (!checkingNow || checkFinished || !root || root.nodeType !== 1) return;
+    if (!checkingNow || checkFinished || !root) return;
+    if (root.nodeType === 3) {
+      const parent = root.parentElement;
+      if (parent && parent.tagName === "SCRIPT" && parent.type === "application/json") {
+        scanScriptElement(parent);
+      }
+      return;
+    }
+    if (root.nodeType !== 1) return;
     if (root.tagName === "SCRIPT" && root.type === "application/json") {
       scanScriptElement(root);
       return;
@@ -358,16 +579,22 @@
   if (checkingNow) {
     if (typeof window.fetch === "function") {
       origFetch = window.fetch;
-      window.fetch = function (...args) {
+      patchedFetch = function (...args) {
+        if (checkFinished) return origFetch.apply(this, args);
         const reqUrl = extractUrl(args[0]);
         const shouldInspect = shouldInspectUrl(reqUrl);
         const promise = origFetch.apply(this, args);
-        if (shouldInspect && !checkFinished) {
+        if (shouldInspect) {
           promise
             .then((res) => {
               if (!res || !res.ok || checkFinished) return;
               const ct = res.headers.get("content-type") || "";
               if (!/json|javascript|text\/plain/i.test(ct)) return;
+              const cl = res.headers.get("content-length");
+              if (cl !== null && cl !== "") {
+                const bytes = Number(cl);
+                if (Number.isFinite(bytes) && bytes > MAX_PAYLOAD_CHARS) return;
+              }
               try {
                 res.clone().text().then(processCandidateText).catch(() => {});
               } catch {}
@@ -376,40 +603,59 @@
         }
         return promise;
       };
+      window.fetch = patchedFetch;
     }
 
     origXhrOpen = XMLHttpRequest.prototype.open;
     origXhrSend = XMLHttpRequest.prototype.send;
-    XMLHttpRequest.prototype.open = function (method, url, ...rest) {
-      this.__igStoryUrl = extractUrl(url);
+    patchedXhrOpen = function (method, url, ...rest) {
+      if (!checkFinished) {
+        xhrUrls.set(this, extractUrl(url));
+      }
       return origXhrOpen.call(this, method, url, ...rest);
     };
-    XMLHttpRequest.prototype.send = function (...args) {
-      if (!checkFinished && shouldInspectUrl(this.__igStoryUrl)) {
-        this.addEventListener(
-          "load",
-          function () {
-            if (checkFinished || this.status < 200 || this.status >= 300) return;
-            if (this.responseType === "" || this.responseType === "text") {
-              processCandidateText(this.responseText);
-            } else if (this.responseType === "json" && this.response) {
-              walkForTray(this.response, new WeakSet());
-            }
-          },
-          { once: true }
-        );
+    patchedXhrSend = function (...args) {
+      if (!checkFinished) {
+        const url = xhrUrls.get(this);
+        if (shouldInspectUrl(url)) {
+          this.addEventListener(
+            "load",
+            function () {
+              if (checkFinished || this.status < 200 || this.status >= 300) return;
+              if (this.responseType === "" || this.responseType === "text") {
+                processCandidateText(this.responseText);
+              } else if (this.responseType === "json" && this.response) {
+                walkForTray(this.response, { count: 0 });
+              }
+            },
+            { once: true }
+          );
+        }
+        xhrUrls.delete(this);
       }
       return origXhrSend.apply(this, args);
     };
+    XMLHttpRequest.prototype.open = patchedXhrOpen;
+    XMLHttpRequest.prototype.send = patchedXhrSend;
 
     timeoutTimer = setTimeout(() => {
       finishStoryCheck(collectedTray.size > 0 ? "ok" : "no_tray");
     }, NO_TRAY_TIMEOUT_MS);
+
+    window.addEventListener("pagehide", clearReturnTimers);
   }
 
-  // --- CHECK SHIELD UI ---
+  // --- CHECK SHIELD UI (attached to <html> so body CSS rules cannot hide it) ---
   const ensureCheckShield = () => {
-    if (!checkingNow || !document.body || document.getElementById("ig-story-check-shield")) return;
+    if (!checkingNow || !document.documentElement) return;
+    if (shieldEl && shieldEl.isConnected) return;
+
+    const existing = document.getElementById("ig-story-check-shield");
+    if (existing) {
+      shieldEl = existing;
+      shieldSubEl = document.getElementById("ig-story-shield-sub");
+      return;
+    }
 
     const shield = document.createElement("div");
     shield.id = "ig-story-check-shield";
@@ -417,7 +663,7 @@
       "position:fixed;inset:0;z-index:2147483647;background:#0b0b0d;color:#f5f5f5;" +
       "touch-action:none;display:flex;flex-direction:column;align-items:center;" +
       "justify-content:center;gap:12px;font-family:-apple-system,BlinkMacSystemFont,sans-serif;" +
-      "text-align:center;padding:24px;";
+      "text-align:center;padding:24px;box-sizing:border-box;";
 
     const title = document.createElement("div");
     title.textContent = "Checking watchlist stories…";
@@ -434,14 +680,85 @@
     cancelBtn.style.cssText =
       "margin-top:8px;padding:8px 16px;border-radius:999px;border:1px solid #3a3a42;" +
       "background:#1c1c21;color:#f5f5f5;font-size:13px;cursor:pointer;";
-    cancelBtn.addEventListener("click", () => finishStoryCheck("cancelled"));
+    cancelBtn.addEventListener("click", () => {
+      if (checkFinished) {
+        navigateToInbox(true);
+      } else {
+        finishStoryCheck("cancelled");
+      }
+    });
 
     shield.append(title, sub, cancelBtn);
-    document.body.appendChild(shield);
+    document.documentElement.appendChild(shield);
+    shieldEl = shield;
+    shieldSubEl = sub;
   };
 
-  // --- INBOX FLOATING WIDGET ---
-  const renderPanelContent = (panel) => {
+  // --- INBOX HEADER WIDGET + DROPDOWN PANEL ---
+  const onDocClickOutside = (e) => {
+    if (!panelOpen || !panelEl) return;
+    if (panelEl.contains(e.target)) return;
+    if (currentWrapEl && currentWrapEl.contains(e.target)) return;
+    closePanel();
+  };
+
+  const onDocScroll = (e) => {
+    if (!panelOpen || !panelEl) return;
+    if (panelEl.contains(e.target)) return;
+    closePanel();
+  };
+
+  const onKeyDown = (e) => {
+    if (e.key === "Escape") closePanel();
+  };
+
+  const onViewportChange = () => {
+    if (panelOpen && panelEl && panelAnchorBtn && panelAnchorBtn.isConnected) {
+      positionPanel(panelEl, panelAnchorBtn);
+    } else if (panelOpen) {
+      closePanel();
+    }
+  };
+
+  function closePanel() {
+    panelOpen = false;
+    if (panelEl) panelEl.style.display = "none";
+    document.removeEventListener("click", onDocClickOutside, true);
+    document.removeEventListener("scroll", onDocScroll, true);
+    document.removeEventListener("keydown", onKeyDown, true);
+    window.removeEventListener("resize", onViewportChange);
+    if (window.visualViewport) {
+      window.visualViewport.removeEventListener("resize", onViewportChange);
+      window.visualViewport.removeEventListener("scroll", onViewportChange);
+    }
+  }
+
+  const positionPanel = (panel, anchorBtn) => {
+    const rect = anchorBtn.getBoundingClientRect();
+    const vv = window.visualViewport;
+    const visLeft = vv ? vv.offsetLeft : 0;
+    const visTop = vv ? vv.offsetTop : 0;
+    const visWidth = vv ? vv.width : window.innerWidth;
+    const visHeight = vv ? vv.height : window.innerHeight;
+
+    const panelWidth = Math.min(PANEL_WIDTH_PX, Math.max(180, visWidth - VIEWPORT_MARGIN_PX * 2));
+    panel.style.width = `${panelWidth}px`;
+    panel.style.maxHeight = `${Math.max(160, visHeight - VIEWPORT_MARGIN_PX * 2)}px`;
+
+    const panelHeight = panel.offsetHeight || 160;
+    const minTop = visTop + VIEWPORT_MARGIN_PX;
+    const maxTop = Math.max(minTop, visTop + visHeight - panelHeight - VIEWPORT_MARGIN_PX);
+    const top = Math.round(Math.max(minTop, Math.min(rect.bottom + 8, maxTop)));
+
+    const minLeft = visLeft + VIEWPORT_MARGIN_PX;
+    const maxLeft = Math.max(minLeft, visLeft + visWidth - panelWidth - VIEWPORT_MARGIN_PX);
+    const left = Math.round(Math.max(minLeft, Math.min(rect.right - panelWidth, maxLeft)));
+
+    panel.style.top = `${top}px`;
+    panel.style.left = `${left}px`;
+  };
+
+  const renderPanelContent = (panel, notice = "") => {
     const state = loadState();
     const unseen = getFilteredUnseen(state);
     panel.replaceChildren();
@@ -456,11 +773,18 @@
     closeBtn.textContent = "×";
     closeBtn.style.cssText =
       "background:none;border:none;color:#a0a0a8;font-size:18px;line-height:1;cursor:pointer;padding:0 2px;";
-    closeBtn.addEventListener("click", () => {
-      panel.style.display = "none";
-    });
+    closeBtn.addEventListener("click", closePanel);
     header.append(hTitle, closeBtn);
     panel.appendChild(header);
+
+    if (notice) {
+      const noteEl = document.createElement("div");
+      noteEl.textContent = notice;
+      noteEl.style.cssText =
+        "margin-bottom:8px;padding:6px 8px;border-radius:8px;background:#2b2316;" +
+        "border:1px solid #8a5a10;color:#fbd38d;font-size:12px;line-height:1.35;";
+      panel.appendChild(noteEl);
+    }
 
     if (unseen.length > 0) {
       const list = document.createElement("div");
@@ -490,6 +814,9 @@
       } else if (state.status === "no_nav_api") {
         empty.textContent =
           "This browser lacks the Navigation API, so the add-on can't pause Instagram Ameliorated's redirect.";
+      } else if (state.status === "storage_blocked") {
+        empty.textContent =
+          "sessionStorage is blocked, so the add-on can't safely pause the Home redirect.";
       } else if (state.status === "blocked_by_main") {
         empty.textContent =
           "Redirect ran before this add-on. Drag this script ABOVE Instagram Ameliorated in Violentmonkey and confirm Allow User Scripts is enabled in Vivaldi Manage Extensions → Violentmonkey → Details.";
@@ -519,19 +846,194 @@
     panelCheckBtn.style.cssText =
       "width:100%;padding:7px 10px;border-radius:8px;border:none;" +
       "background:#0095f6;color:#fff;font-size:12px;font-weight:600;cursor:pointer;" +
-      `opacity:${startingCheck ? "0.6" : "1"};`;
+      `opacity:${startingCheck ? "0.5" : "1"};`;
     panelCheckBtn.addEventListener("click", startStoryCheck);
     panel.appendChild(panelCheckBtn);
   };
 
-  const ensureInboxWidget = (force = false, startOpen = false) => {
-    const existing = document.getElementById("ig-story-notifier-wrap");
+  const ensurePanel = () => {
+    if (!document.body) return null;
+    let panel = document.getElementById(PANEL_ID);
+    if (!panel) {
+      panel = document.createElement("div");
+      panel.id = PANEL_ID;
+      panel.style.cssText =
+        "display:none;position:fixed;z-index:2147483640;box-sizing:border-box;" +
+        "overflow-y:auto;background:#16161a;color:#f5f5f5;border:1px solid #303038;" +
+        "border-radius:14px;padding:12px;box-shadow:0 8px 24px rgba(0,0,0,0.45);" +
+        "font-size:13px;font-family:-apple-system,BlinkMacSystemFont,sans-serif;";
+      document.body.appendChild(panel);
+    }
+    panelEl = panel;
+    return panel;
+  };
+
+  const openPanel = (anchorBtn, notice = "") => {
+    const panel = ensurePanel();
+    if (!panel || !anchorBtn) return;
+    panelAnchorBtn = anchorBtn;
+    renderPanelContent(panel, notice);
+    panel.style.visibility = "hidden";
+    panel.style.display = "block";
+    positionPanel(panel, anchorBtn);
+    panel.style.visibility = "visible";
+
+    if (!panelOpen) {
+      panelOpen = true;
+      document.addEventListener("click", onDocClickOutside, true);
+      document.addEventListener("scroll", onDocScroll, { capture: true, passive: true });
+      document.addEventListener("keydown", onKeyDown, true);
+      window.addEventListener("resize", onViewportChange);
+      if (window.visualViewport) {
+        window.visualViewport.addEventListener("resize", onViewportChange);
+        window.visualViewport.addEventListener("scroll", onViewportChange);
+      }
+    }
+  };
+
+  const stopMountObserver = () => {
+    if (mountObserver) {
+      mountObserver.disconnect();
+      mountObserver = null;
+    }
+    clearTimeout(mountTimeout);
+    mountTimeout = null;
+    if (mountRafId !== null) {
+      cancelAnimationFrame(mountRafId);
+      mountRafId = null;
+    }
+  };
+
+  const stopHeaderObserver = () => {
+    if (headerObserver) {
+      headerObserver.disconnect();
+      headerObserver = null;
+    }
+    observedHeaderRow = null;
+  };
+
+  const stopBodyObserver = () => {
+    if (activeObserver) {
+      activeObserver.disconnect();
+      activeObserver = null;
+    }
+  };
+
+  const startBodyObserver = () => {
+    if (activeObserver || mountFailed || !isInboxPath() || !document.body) return;
+    // Shallow body observer only (no subtree), active strictly on /direct/inbox/
+    activeObserver = new MutationObserver(() => {
+      if (!isInboxPath()) {
+        removeInboxWidget();
+        return;
+      }
+      if (!mountFailed && (!currentWrapEl || !currentWrapEl.isConnected)) {
+        ensureInboxWidget();
+      }
+    });
+    activeObserver.observe(document.body, { childList: true });
+  };
+
+  const watchHeaderRow = (actionsRow) => {
+    if (observedHeaderRow === actionsRow && headerObserver) return;
+    stopHeaderObserver();
+    observedHeaderRow = actionsRow;
+    headerRemountCount = 0;
+
+    // Shallow observer on the header actions row only (zero firing while scrolling/chatting)
+    headerObserver = new MutationObserver(() => {
+      if (!isInboxPath()) {
+        removeInboxWidget();
+        return;
+      }
+      if (!actionsRow.isConnected) {
+        stopHeaderObserver();
+        headerRemountCount = 0;
+        scheduleHeaderMount();
+        return;
+      }
+      const existing = document.getElementById(WRAP_ID);
+      if (!existing || existing.parentElement !== actionsRow) {
+        if (headerRemountCount >= MAX_HEADER_REMOUNTS) {
+          stopHeaderObserver();
+          return;
+        }
+        headerRemountCount += 1;
+        ensureInboxWidget(false, false);
+      }
+    });
+    headerObserver.observe(actionsRow, { childList: true });
+  };
+
+  const scheduleHeaderMount = () => {
+    if (mountFailed || mountObserver || !isInboxPath() || !document.body) return;
+
+    // Temporary rAF-throttled subtree observer that stops immediately once mounted or timed out
+    mountObserver = new MutationObserver(() => {
+      if (!isInboxPath()) {
+        stopMountObserver();
+        return;
+      }
+      if (mountRafId !== null) return;
+      mountRafId = requestAnimationFrame(() => {
+        mountRafId = null;
+        if (!isInboxPath()) {
+          stopMountObserver();
+          return;
+        }
+        if (findNewMessageAnchor()) {
+          stopMountObserver();
+          ensureInboxWidget(false, false);
+        }
+      });
+    });
+    mountObserver.observe(document.body, { childList: true, subtree: true });
+    mountTimeout = setTimeout(() => {
+      stopMountObserver();
+      mountFailed = true;
+      stopBodyObserver();
+    }, HEADER_MOUNT_TIMEOUT_MS);
+  };
+
+  const removeInboxWidget = () => {
+    closePanel();
+    stopMountObserver();
+    stopHeaderObserver();
+    stopBodyObserver();
+    const existingWrap = document.getElementById(WRAP_ID);
+    if (existingWrap) existingWrap.remove();
+    const existingPanel = document.getElementById(PANEL_ID);
+    if (existingPanel) existingPanel.remove();
+    currentWrapEl = null;
+    panelEl = null;
+    panelAnchorBtn = null;
+  };
+
+  const ensureInboxWidget = (force = false, startOpen = false, notice = "") => {
     if (!isInboxPath()) {
-      if (existing) existing.remove();
+      removeInboxWidget();
       return;
     }
     if (!document.body) return;
-    if (existing && !force) return;
+
+    const anchor = findNewMessageAnchor();
+    if (!anchor) {
+      scheduleHeaderMount();
+      return;
+    }
+    stopMountObserver();
+
+    const { actionsRow, insertBefore } = anchor;
+    const existing = document.getElementById(WRAP_ID);
+    if (existing && existing.parentElement === actionsRow && !force) {
+      currentWrapEl = existing;
+      panelAnchorBtn = existing.querySelector("[data-ig-story-toggle-btn]") || panelAnchorBtn;
+      watchHeaderRow(actionsRow);
+      if (startOpen && panelAnchorBtn) openPanel(panelAnchorBtn, notice);
+      return;
+    }
+
+    closePanel();
     if (existing) existing.remove();
 
     const state = loadState();
@@ -539,56 +1041,60 @@
     const hasError =
       state?.status === "no_tray" ||
       state?.status === "blocked_by_main" ||
-      state?.status === "no_nav_api";
+      state?.status === "no_nav_api" ||
+      state?.status === "storage_blocked";
 
     const wrap = document.createElement("div");
-    wrap.id = "ig-story-notifier-wrap";
+    wrap.id = WRAP_ID;
     wrap.style.cssText =
-      "position:fixed;right:14px;bottom:calc(18px + env(safe-area-inset-bottom, 0px));" +
-      "z-index:2147483640;display:flex;flex-direction:column;align-items:flex-end;gap:8px;" +
-      "font-family:-apple-system,BlinkMacSystemFont,sans-serif;";
+      "display:inline-flex;align-items:center;gap:6px;margin-right:12px;" +
+      "align-self:center;flex-shrink:0;color:inherit;";
 
-    const panel = document.createElement("div");
-    panel.style.cssText =
-      `display:${startOpen ? "block" : "none"};min-width:230px;max-width:290px;` +
-      "background:#16161a;color:#f5f5f5;border:1px solid #303038;border-radius:14px;" +
-      "padding:12px;box-shadow:0 8px 24px rgba(0,0,0,0.45);font-size:13px;";
-    if (startOpen) renderPanelContent(panel);
+    const storiesBtn = document.createElement("button");
+    storiesBtn.type = "button";
+    storiesBtn.dataset.igStoryToggleBtn = "1";
+    storiesBtn.title = "Watchlist stories";
+    storiesBtn.setAttribute("aria-label", "Watchlist stories");
+    storiesBtn.style.cssText =
+      "position:relative;display:inline-flex;align-items:center;justify-content:center;" +
+      "padding:4px;margin:0;background:none;border:none;color:inherit;cursor:pointer;" +
+      "line-height:1;-webkit-tap-highlight-color:transparent;";
 
-    const pill = document.createElement("div");
-    pill.style.cssText =
-      "display:flex;align-items:center;border-radius:999px;overflow:hidden;" +
-      "background:#1e1e24;border:1px solid #383842;box-shadow:0 4px 14px rgba(0,0,0,0.4);";
-
-    const listBtn = document.createElement("button");
-    listBtn.type = "button";
-    listBtn.style.cssText =
-      "display:flex;align-items:center;gap:6px;padding:8px 10px 8px 12px;" +
-      "background:none;border:none;color:#f5f5f5;font-size:12px;font-weight:600;cursor:pointer;";
-    const labelSpan = document.createElement("span");
-    labelSpan.textContent = "Stories";
-    listBtn.appendChild(labelSpan);
+    storiesBtn.appendChild(
+      createSvgIcon(24, [
+        ["circle", { cx: "12", cy: "12", r: "9.5", "stroke-dasharray": "6.5 3.5" }],
+        ["circle", { cx: "12", cy: "12", r: "4.8" }],
+      ])
+    );
 
     if (unseen.length > 0) {
       const badge = document.createElement("span");
       badge.textContent = String(unseen.length);
       badge.style.cssText =
-        "min-width:18px;height:18px;padding:0 5px;border-radius:999px;background:#ff3040;" +
-        "color:#fff;font-size:11px;display:inline-flex;align-items:center;justify-content:center;";
-      listBtn.appendChild(badge);
+        "position:absolute;top:-2px;right:-4px;min-width:16px;height:16px;padding:0 4px;" +
+        "border-radius:999px;background:#ff3040;color:#fff;font-size:10px;font-weight:700;" +
+        "display:inline-flex;align-items:center;justify-content:center;pointer-events:none;" +
+        "font-family:-apple-system,BlinkMacSystemFont,sans-serif;box-sizing:border-box;";
+      storiesBtn.appendChild(badge);
     } else if (hasError) {
       const warn = document.createElement("span");
       warn.textContent = "!";
       warn.style.cssText =
-        "min-width:18px;height:18px;border-radius:999px;background:#d97706;" +
-        "color:#fff;font-size:11px;display:inline-flex;align-items:center;justify-content:center;";
-      listBtn.appendChild(warn);
+        "position:absolute;top:-2px;right:-4px;min-width:16px;height:16px;padding:0 4px;" +
+        "border-radius:999px;background:#d97706;color:#fff;font-size:10px;font-weight:700;" +
+        "display:inline-flex;align-items:center;justify-content:center;pointer-events:none;" +
+        "font-family:-apple-system,BlinkMacSystemFont,sans-serif;box-sizing:border-box;";
+      storiesBtn.appendChild(warn);
     }
 
-    listBtn.addEventListener("click", () => {
-      const opening = panel.style.display === "none";
-      if (opening) renderPanelContent(panel);
-      panel.style.display = opening ? "block" : "none";
+    storiesBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (panelOpen) {
+        closePanel();
+      } else {
+        openPanel(storiesBtn, "");
+      }
     });
 
     const quickCheckBtn = document.createElement("button");
@@ -596,23 +1102,60 @@
     quickCheckBtn.dataset.igStoryCheckBtn = "1";
     quickCheckBtn.disabled = startingCheck;
     quickCheckBtn.title = "Check stories now";
-    quickCheckBtn.textContent = "↻";
+    quickCheckBtn.setAttribute("aria-label", "Check stories now");
     quickCheckBtn.style.cssText =
-      "padding:8px 12px 8px 10px;background:#2a2a32;border:none;border-left:1px solid #383842;" +
-      "color:#f5f5f5;font-size:14px;font-weight:700;cursor:pointer;" +
-      `opacity:${startingCheck ? "0.6" : "1"};`;
-    quickCheckBtn.addEventListener("click", startStoryCheck);
+      "display:inline-flex;align-items:center;justify-content:center;" +
+      "padding:4px;margin:0;background:none;border:none;color:inherit;cursor:pointer;" +
+      `line-height:1;-webkit-tap-highlight-color:transparent;opacity:${startingCheck ? "0.5" : "1"};`;
 
-    pill.append(listBtn, quickCheckBtn);
-    wrap.append(panel, pill);
-    document.body.appendChild(wrap);
+    quickCheckBtn.appendChild(
+      createSvgIcon(20, [
+        ["path", { d: "M21 12a9 9 0 1 1-2.64-6.36" }],
+        ["polyline", { points: "21 3 21 9 15 9" }],
+      ])
+    );
+
+    quickCheckBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      startStoryCheck();
+    });
+
+    wrap.append(storiesBtn, quickCheckBtn);
+    actionsRow.insertBefore(wrap, insertBefore);
+
+    currentWrapEl = wrap;
+    panelAnchorBtn = storiesBtn;
+    watchHeaderRow(actionsRow);
+
+    if (startOpen) {
+      openPanel(storiesBtn, notice);
+    }
   };
 
-  // --- LIFECYCLE (lean on normal pages; active observer only during check) ---
+  // --- LIFECYCLE ---
+  window.addEventListener("pagehide", () => {
+    clearTimeout(startResetTimer);
+    startResetTimer = null;
+  });
+
   window.addEventListener("pageshow", (event) => {
+    clearTimeout(startResetTimer);
+    startResetTimer = null;
     startingCheck = false;
-    if (!checkingNow && event.persisted) {
-      ensureInboxWidget(true, false);
+    if (checkingNow && event.persisted && checkFinished && !isInboxPath()) {
+      returnToInbox();
+    } else if (!checkingNow && event.persisted) {
+      if (isInboxPath()) {
+        mountFailed = false;
+        headerRemountCount = 0;
+        wasInboxRoute = true;
+        startBodyObserver();
+        ensureInboxWidget(true, false);
+      } else {
+        wasInboxRoute = false;
+        removeInboxWidget();
+      }
     } else {
       setCheckButtonsBusy(false);
     }
@@ -637,26 +1180,49 @@
     } else {
       document.addEventListener("DOMContentLoaded", startCheckObserver, { once: true });
     }
+    if (document.readyState === "loading") {
+      document.addEventListener(
+        "DOMContentLoaded",
+        () => scanSubtreeForScripts(document.documentElement),
+        { once: true }
+      );
+    }
   } else {
-    const startNormalMode = () => {
-      ensureInboxWidget();
-      // Shallow body observer only (no subtree) so chatting/scrolling never wakes this script
-      if (document.body) {
-        activeObserver = new MutationObserver(() => ensureInboxWidget());
-        activeObserver.observe(document.body, { childList: true });
+    const onRouteChange = () => {
+      if (isHomePath()) {
+        const flag = readCheckFlag();
+        if (flag && flag.until > Date.now() && !flag.reloaded) {
+          if (writeCheckFlag({ ...flag, reloaded: true })) {
+            window.location.reload();
+            return;
+          }
+        }
+      }
+
+      if (isInboxPath()) {
+        if (!wasInboxRoute) {
+          mountFailed = false;
+          headerRemountCount = 0;
+        }
+        wasInboxRoute = true;
+        startBodyObserver();
+        ensureInboxWidget();
+      } else {
+        wasInboxRoute = false;
+        removeInboxWidget();
       }
     };
 
     if (window.navigation) {
-      window.navigation.addEventListener("currententrychange", () => ensureInboxWidget());
+      window.navigation.addEventListener("currententrychange", onRouteChange);
     } else {
-      window.addEventListener("popstate", () => ensureInboxWidget());
+      window.addEventListener("popstate", onRouteChange);
     }
 
     if (document.body) {
-      startNormalMode();
+      onRouteChange();
     } else {
-      document.addEventListener("DOMContentLoaded", startNormalMode, { once: true });
+      document.addEventListener("DOMContentLoaded", onRouteChange, { once: true });
     }
   }
 })();
