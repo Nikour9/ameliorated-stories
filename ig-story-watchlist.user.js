@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Story Watchlist Add-on (for Instagram Ameliorated)
 // @namespace    local.ig.story.watchlist.addon
-// @version      2.2.0
+// @version      2.3.0
 // @description  Check from your DMs whether a short list of people have new Stories, without opening the Home feed.
 // @author       Nikour9
 // @license      GPL-3.0
@@ -33,7 +33,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '2.2.0';
+  const VERSION = '2.3.0';
   const MINUTE = 60 * 1000;
   const HOUR = 60 * MINUTE;
   const DAY = 24 * HOUR;
@@ -532,6 +532,9 @@
     li { border-top: 1px solid var(--line); }
     li:first-child { border-top: 0; }
     .row { display: flex; align-items: center; gap: 10px; min-height: 52px; color: inherit; text-decoration: none; }
+    .profile { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; min-height: 52px; color: inherit; text-decoration: none; }
+    .story { flex: none; display: grid; place-items: center; width: 44px; height: 52px; margin-left: -2px; text-decoration: none; -webkit-tap-highlight-color: transparent; }
+    .story:active .face { transform: scale(.92); }
     .who { flex: 1; min-width: 0; overflow-wrap: anywhere; }
     .state { color: var(--dim); font-size: 13px; white-space: nowrap; text-align: right; }
     small { display: block; color: var(--dim); font-size: 12px; font-weight: 400; }
@@ -704,6 +707,8 @@
     return el;
   }
 
+  // The ring opens Stories only when there are some. Watching shows up in that person's viewers list,
+  // so there is a gap between the two links and everything else in the row opens the profile.
   function statusRow({ name, kind, latest, muted, count, closeFriends }, now) {
     const age = latest ? formatAgo(latest, now) : '';
     const text = {
@@ -713,10 +718,12 @@
       .filter(Boolean).join(', ');
     const left = kind === 'new' || kind === 'has' ? formatLeft(latest, now) : null;
     return h('li', { className: `${kind}${closeFriends ? ' close-friends' : ''}` },
-      h('a', { className: 'row', href: `https://www.instagram.com/${name}/` },
-        face(name),
-        h('span', { className: 'who' }, `@${name}`, details ? h('small', {}, details) : null),
-        h('span', { className: 'state' }, text, left ? h('small', { className: 'soon' }, `Ends in ${left}`) : null)));
+      h('div', { className: 'row' },
+        latest ? h('a', { className: 'story', href: `${HOME_URL}stories/${name}/`, 'aria-label': `Watch ${name}'s Stories` }, face(name)) : null,
+        h('a', { className: 'profile', href: `${HOME_URL}${name}/` },
+          latest ? null : face(name),
+          h('span', { className: 'who' }, `@${name}`, details ? h('small', {}, details) : null),
+          h('span', { className: 'state' }, text, left ? h('small', { className: 'soon' }, `Ends in ${left}`) : null))));
   }
 
   function editRow({ name }) {

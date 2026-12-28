@@ -122,6 +122,34 @@ describe('in the browser', { concurrency: 6 }, () => {
     await t.done();
   });
 
+  test('the ring opens Stories and the rest of the row opens the profile', async () => {
+    const t = await open({ saved: { watchlist: ['ana', 'ben', 'cy'], result: { ...goodResult(), checked: ['ana', 'ben', 'cy'] } } });
+    await t.ring.tap();
+    const story = t.panel.getByRole('link', { name: "Watch ana's Stories" });
+    const profile = t.panel.getByRole('link', { name: /@ana/ });
+    const [a, b] = [await story.boundingBox(), await profile.boundingBox()];
+    assert.ok(a.width >= 44 && a.height >= 44, 'big enough to hit');
+    assert.ok(b.x - (a.x + a.width) >= 8, 'a gap between the two');
+    await profile.tap();
+    await t.page.waitForURL('https://www.instagram.com/ana/');
+
+    await t.page.goto(INBOX);
+    assert.equal(await t.badge.textContent(), '2');
+    await t.ring.tap();
+    await story.tap();
+    await t.page.waitForURL('https://www.instagram.com/stories/ana/');
+    await t.page.goto(INBOX);
+    assert.equal(await t.badge.textContent(), '1');
+
+    // No Stories: the initial is just part of the profile link.
+    await t.ring.tap();
+    assert.equal(await t.panel.getByRole('link', { name: /Watch cy/ }).count(), 0);
+    await t.panel.locator('.none .face').tap();
+    await t.page.waitForURL('https://www.instagram.com/cy/');
+    assert.equal(t.homeRequests.length, 0);
+    await t.done();
+  });
+
   test('says when the next automatic check can happen', async () => {
     const t = await open({ saved: { watchlist: ['ana'], auto: { on: true }, gate: { last: Date.now() - 60_000 } } });
     await t.ring.tap();
