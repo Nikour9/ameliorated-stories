@@ -16,7 +16,8 @@ Each person in the popup has a coloured initial with a ring: bright for new Stor
 In the popup:
 
 - **Edit** adds or removes people. You can paste a username, a profile link or a whole list.
-- Tapping a person opens their profile, not the Stories viewer.
+- Tapping someone's **ring** opens their Stories. This counts as a normal view, so they can see that you watched.
+- Tapping anywhere else on the row opens their profile.
 - **Copy list** makes a backup of your watchlist.
 - **Check when I open my DMs** turns on automatic checks. It is off to begin with.
 
@@ -45,7 +46,7 @@ Each check downloads the Home page once in the background and reads the story li
 - **Trouble turns them off.** If Instagram refuses a check, logs you out, wants account confirmation or changes its page, automatic checks stay off until you turn them back on.
 - **Limits.** At least one minute between checks, and at most 10 an hour.
 - **It backs off.** If Instagram says to slow down or refuses a check, checks pause for an hour, then longer each time. If Instagram wants you to confirm something about your account, checks stop until you resume them.
-- **It only reads.** It never likes, follows, messages or marks Stories as seen. It never reads your cookies, and it never uses or saves the login tokens inside the page.
+- **It only reads.** It never likes, follows, messages or marks Stories as seen by itself. It never reads your cookies, and it never uses or saves the login tokens inside the page.
 - **Your list stays private.** It is stored inside Violentmonkey, where Instagram's scripts can't read it, and never in this repository. The popup shows initials instead of profile pictures, because loading pictures could show Instagram who is on your list.
 
 Tests check these rules on every change.
