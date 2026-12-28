@@ -124,6 +124,70 @@ describe('in the browser', { concurrency: 6 }, () => {
     await t.done();
   });
 
+  const oldResult = () => ({ ...goodResult(), at: Date.now() - 4 * 3600_000 });
+  const anaIsNew = () => ({ body: homeHtml([reel('ana', ago(1), 0)]) });
+  const setHidden = (page, hidden) => page.evaluate((h) => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => h });
+    document.dispatchEvent(new Event('visibilitychange'));
+  }, hidden);
+
+  test('automatic checks are off until switched on', async () => {
+    const t = await open({ saved: { watchlist: ['ana'], result: oldResult() } });
+    await t.page.waitForTimeout(6000);
+    assert.equal(t.homeRequests.length, 0);
+    await t.ring.tap();
+    const toggle = t.panel.getByRole('switch');
+    assert.equal(await toggle.getAttribute('aria-checked'), 'false');
+    await toggle.tap();
+    assert.equal(await toggle.getAttribute('aria-checked'), 'true');
+    assert.equal((await t.get('auto')).on, true);
+    await t.done();
+  });
+
+  test('automatic: one quiet check after staying in the inbox, and none on the next refresh', async () => {
+    const t = await open({ saved: { watchlist: ['ana'], auto: { on: true } }, home: anaIsNew });
+    await t.page.waitForTimeout(3000);
+    assert.equal(t.homeRequests.length, 0);
+    await t.badge.waitFor();
+    assert.equal(t.homeRequests.length, 1);
+    assert.equal(await t.toast.isVisible(), false);
+    await t.page.reload();
+    await t.page.waitForTimeout(6000);
+    assert.equal(t.homeRequests.length, 1);
+    await t.done();
+  });
+
+  test('automatic: leaving early cancels it, coming back starts the wait again', async () => {
+    const t = await open({ saved: { watchlist: ['ana'], auto: { on: true } }, home: anaIsNew });
+    await t.ring.waitFor();
+    await setHidden(t.page, true);
+    await t.page.waitForTimeout(6000);
+    assert.equal(t.homeRequests.length, 0);
+    await setHidden(t.page, false);
+    await t.badge.waitFor();
+    assert.equal(t.homeRequests.length, 1);
+    await t.done();
+  });
+
+  test('automatic: moving to a chat cancels it, and other pages never check', async () => {
+    const t = await open({ saved: { watchlist: ['ana'], auto: { on: true } } });
+    await t.ring.waitFor();
+    await t.page.evaluate(() => history.pushState({}, '', '/direct/t/123/'));
+    await t.page.waitForTimeout(6000);
+    assert.equal(t.homeRequests.length, 0);
+    await t.done();
+  });
+
+  test('automatic: trouble switches it off and the popup says so', async () => {
+    const t = await open({ saved: { watchlist: ['ana'], auto: { on: true } }, home: () => ({ status: 429, body: '' }) });
+    await t.dot.waitFor();
+    assert.equal(await t.toast.isVisible(), false);
+    await t.ring.tap();
+    await t.panel.getByText('Turned off after a problem').waitFor();
+    assert.equal(await t.panel.getByRole('switch').getAttribute('aria-checked'), 'false');
+    await t.done();
+  });
+
   test('a failed check keeps the last results and says what went wrong', async () => {
     const t = await open({ saved: { watchlist: ['ana', 'ben'], result: goodResult() }, home: () => ({ body: homeHtml(null) }) });
     assert.equal(await t.badge.textContent(), '2');
