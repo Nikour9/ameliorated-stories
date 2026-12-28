@@ -97,6 +97,32 @@ test('gate: account confirmation stops checks until resumed; a clock change cann
   assert.equal(rules.gateStatus({ lockUntil: NOW + 400 * DAY, starts: [NOW + 5 * DAY] }, NOW).open, true);
 });
 
+test('automatic: off by default, and waits 3 hours after any check', () => {
+  const on = { on: true };
+  assert.equal(rules.autoDue({}, {}, null, NOW), false);
+  assert.equal(rules.autoDue(on, {}, null, NOW), true);
+  assert.equal(rules.autoDue(on, { last: NOW - 3 * HOUR + 1 }, null, NOW), false);
+  assert.equal(rules.autoDue(on, { last: NOW - 3 * HOUR }, null, NOW), true);
+  assert.equal(rules.autoDue(on, {}, { at: NOW - HOUR }, NOW), false); // checked with v2.0, which saved no "last"
+  assert.equal(rules.autoDue(on, { last: NOW + DAY }, null, NOW), true); // clock changed
+});
+
+test('automatic: at most 6 a day, and never while checks are paused', () => {
+  const starts = Array.from({ length: 6 }, (_, i) => NOW - (i + 1) * 3.5 * HOUR);
+  assert.equal(rules.autoDue({ on: true, starts }, {}, null, NOW), false);
+  assert.equal(rules.autoDue({ on: true, starts: starts.slice(1) }, {}, null, NOW), true);
+  assert.equal(rules.autoDue({ on: true }, { confirm: true }, null, NOW), false);
+  assert.equal(rules.autoDue({ on: true }, { lockUntil: NOW + HOUR }, null, NOW), false);
+});
+
+test('automatic: trouble turns it off, a bad connection does not', () => {
+  for (const code of ['rate_limited', 'blocked', 'login', 'challenge', 'no_tray', 'bad_tray']) {
+    assert.deepEqual(rules.autoAfter({ on: true, starts: [1] }, code), { on: false, starts: [1], stoppedBy: code });
+  }
+  for (const code of ['ok', 'network', 'timeout', 'server']) assert.equal(rules.autoAfter({ on: true }, code).on, true);
+  assert.deepEqual(rules.autoAfter({}, 'login'), {});
+});
+
 test('status: covers every state, and stories expire after 24 hours', () => {
   const story = (latest, seen) => ({ latest, seen, muted: false });
   const result = {

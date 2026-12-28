@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Story Watchlist Add-on (for Instagram Ameliorated)
 // @namespace    local.ig.story.watchlist.addon
-// @version      2.0.0
+// @version      2.1.1
 // @description  Check from your DMs whether a short list of people have new Stories, without opening the Home feed.
 // @author       Nikour9
 // @license      GPL-3.0
@@ -22,7 +22,9 @@
 // Your watchlist is NOT stored in this file. Add people from the popup in your DMs.
 //
 // Safety rules (test/safety.test.js enforces the ones that can be read from the code):
-//   - One request per tap: a plain GET of Instagram's Home page. Never automatic, never retried.
+//   - One request per check: a plain GET of Instagram's Home page, never retried.
+//   - Automatic checks are off unless you turn them on. Even then they only happen while you are looking
+//     at your inbox, at most every 3 hours and 6 times a day, and any trouble turns them off again.
 //   - Never reads cookies, never uses or saves login tokens, never likes, follows, messages or marks as seen.
 //   - Runs isolated from Instagram's own scripts, and keeps its data in the userscript manager.
 //   - Stops by itself when Instagram says to slow down or asks for account confirmation.
@@ -30,13 +32,16 @@
 (function () {
   'use strict';
 
-  const VERSION = '2.0.0';
+  const VERSION = '2.1.1';
   const MINUTE = 60 * 1000;
   const HOUR = 60 * MINUTE;
   const DAY = 24 * HOUR;
 
   const COOLDOWN = MINUTE;         // minimum gap between checks
   const MAX_PER_HOUR = 10;
+  const AUTO_GAP = 3 * HOUR;       // automatic checks: minimum time since any check
+  const AUTO_MAX_PER_DAY = 6;
+  const AUTO_DELAY = 5 * 1000;     // how long you must stay in the inbox first
   const HOME_URL = 'https://www.instagram.com/';
   const FETCH_TIMEOUT = 30 * 1000;
   const PLACE_DELAY = 300;         // how often page changes may trigger a look at the header
@@ -216,6 +221,25 @@
     return gate;
   }
 
+  // Problems that turn automatic checks off until the user turns them back on.
+  // A bad connection isn't one: it just waits for the next turn.
+  const AUTO_STOPPERS = ['rate_limited', 'blocked', 'login', 'challenge', 'no_tray', 'bad_tray'];
+
+  // Whether an automatic check is allowed now. auto is { on, starts, stoppedBy }.
+  function autoDue(auto, gate, result, now) {
+    if (auto.on !== true || !gateStatus(gate, now).open) return false;
+    // Times in the future mean the phone's clock changed, so they are ignored.
+    const past = [gate.last, result?.at, ...(gate.starts || []), ...(auto.starts || [])].filter((t) => t <= now);
+    if (now - Math.max(0, ...past) < AUTO_GAP) return false;
+    return autoStartsToday(auto, now).length < AUTO_MAX_PER_DAY;
+  }
+
+  const autoStartsToday = (auto, now) => (auto.starts || []).filter((t) => t <= now && now - t < DAY);
+
+  function autoAfter(auto, code) {
+    return auto.on && AUTO_STOPPERS.includes(code) ? { ...auto, on: false, stoppedBy: code } : auto;
+  }
+
   // What to show for one person: new | has | opened | seen | none | unchecked.
   function storyStatus(name, { result, opened }, now) {
     if (!result?.checked?.includes(name)) return { kind: 'unchecked' };
@@ -254,7 +278,7 @@
   if (typeof module === 'object' && module && module.exports) {
     module.exports = {
       parseUsernames, profileFromPath, storyOwnerFromPath, extractTray, readTray, readHome,
-      gateStatus, gateAfter, storyStatus, listStatuses, formatAgo, formatWait,
+      gateStatus, gateAfter, autoDue, autoAfter, storyStatus, listStatuses, formatAgo, formatWait,
     };
     return;
   }
@@ -270,6 +294,7 @@
   };
   const getStories = () => ({ result: read('result', null), opened: read('opened', {}) });
   const getGate = () => read('gate', {});
+  const getAuto = () => read('auto', {});
 
   // v1 left usernames in storage that Instagram's own scripts can read.
   function removeV1Data() {
@@ -303,7 +328,8 @@
 
   let running = null; // AbortController of the check in progress
 
-  async function runCheck() {
+  async function runCheck(options) {
+    const automatic = options?.automatic === true;
     if (running) return;
     if (!getWatchlist().length) {
       openPanel();
@@ -320,7 +346,11 @@
       return;
     }
     // Counted before the request, so a crash or a closed tab can't skip the limits.
-    GM_setValue('gate', { ...gate, starts: [...recentStarts(gate, startedAt), startedAt] });
+    GM_setValue('gate', { ...gate, last: startedAt, starts: [...recentStarts(gate, startedAt), startedAt] });
+    if (automatic) {
+      const auto = getAuto();
+      GM_setValue('auto', { ...auto, starts: [...autoStartsToday(auto, startedAt), startedAt] });
+    }
 
     running = new AbortController();
     let timedOut = false;
@@ -328,7 +358,7 @@
       timedOut = true;
       running.abort();
     }, FETCH_TIMEOUT);
-    flash = null;
+    if (!automatic) flash = null;
     render();
 
     let outcome;
@@ -356,9 +386,10 @@
       return;
     }
     GM_setValue('gate', gateAfter(getGate(), code, retryAfter, now));
-    GM_setValue('report', { code, facts, at: now, ms: now - startedAt });
+    GM_setValue('auto', autoAfter(getAuto(), code));
+    GM_setValue('report', { code, facts, automatic, at: now, ms: now - startedAt });
     if (code !== 'ok') {
-      finishWithProblem(code);
+      finishWithProblem(code, automatic);
       return;
     }
     const checked = getWatchlist();
@@ -366,7 +397,7 @@
     GM_setValue('opened', {}); // Instagram's own "seen" information is fresher than ours
     GM_setValue('problem', null);
     render();
-    if (!panel.matches(':popover-open')) {
+    if (!automatic && !panel.matches(':popover-open')) {
       const fresh = listStatuses(checked, getStories(), now).filter((s) => s.kind === 'new');
       const names = fresh.slice(0, 3).map((s) => `@${s.name}`).join(', ');
       const more = fresh.length > 3 ? ` and ${fresh.length - 3} more` : '';
@@ -374,10 +405,33 @@
     }
   }
 
-  function finishWithProblem(code) {
+  // Automatic checks stay quiet: the orange dot and the popup tell the story.
+  function finishWithProblem(code, quiet = false) {
     GM_setValue('problem', { code, at: Date.now() });
     render();
-    if (!panel.matches(':popover-open')) showToast(PROBLEMS[code]);
+    if (!quiet && !panel.matches(':popover-open')) showToast(PROBLEMS[code]);
+  }
+
+  // Called when the inbox opens or comes back into view. Waits once, then checks only if one is due.
+  let autoTimer = 0;
+  function considerAutoCheck() {
+    clearTimeout(autoTimer);
+    if (canAutoCheck()) {
+      autoTimer = setTimeout(() => {
+        if (canAutoCheck()) runCheck({ automatic: true });
+      }, AUTO_DELAY);
+    }
+  }
+
+  function canAutoCheck() {
+    return isInbox() && !document.hidden && !running && navigator.onLine !== false && !navigator.connection?.saveData &&
+      getWatchlist().length > 0 && autoDue(getAuto(), getGate(), read('result', null), Date.now());
+  }
+
+  function toggleAuto() {
+    const { starts } = getAuto(); // kept, so switching off and on can't reset the daily limit
+    GM_setValue('auto', { on: !getAuto().on, starts });
+    render();
   }
 
   // Contains no usernames, tokens or page content, so it is safe to post publicly.
@@ -390,6 +444,7 @@
       `Result: ${report.code} (HTTP ${f.status ?? '-'}, page: ${f.page ?? '-'})`,
       `Page: ${f.kb ?? '-'} KB, ${f.blocks ?? '-'} data blocks, story key present: ${f.hasKey ?? '-'}`,
       `Story list: ${f.items ?? '-'} entries, ${f.readable ?? '-'} readable`,
+      `Started: ${report.automatic ? 'automatically' : 'by hand'}, automatic checks ${getAuto().on ? 'on' : 'off'}`,
       `Took: ${(report.ms / 1000).toFixed(1)}s at ${new Date(report.at).toISOString()}`,
       `Browser: ${navigator.userAgent}`,
     ].join('\n');
@@ -401,10 +456,11 @@
   // ---------------------------------------------------------------------------
 
   const CSS = `
-    :host { all: initial; display: inline-flex; align-self: center; flex: none; color: inherit; }
+    /* No height of its own: the tap areas are taller than Instagram's icons and would stretch its header row. */
+    :host { all: initial; display: inline-flex; align-items: center; height: 0; align-self: center; flex: none; color: inherit; }
     * { box-sizing: border-box; }
     [hidden] { display: none !important; }
-    .root { --bg: #fff; --fg: #0f1419; --dim: #5f6771; --line: #dfe2e6; --soft: #f1f3f5;
+    .root { display: flex; --bg: #fff; --fg: #0f1419; --dim: #5f6771; --line: #dfe2e6; --soft: #f1f3f5;
       --blue: #0074cc; --red: #e0233a; --warn-bg: #fff4dc; --warn-fg: #6b4500;
       font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: inherit; }
     .root[data-theme="dark"] { --bg: #1b1d21; --fg: #f3f4f6; --dim: #a5abb4; --line: #363a41; --soft: #282b31;
@@ -451,6 +507,13 @@
     .meta { margin: 0 0 10px; color: var(--dim); font-size: 12px; }
     .check { width: 100%; min-height: 44px; border-radius: 10px; background: #0074cc; color: #fff; font-weight: 650; }
     .check:disabled { background: var(--soft); color: var(--dim); cursor: default; }
+    .auto { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 52px; margin-top: 8px; text-align: left; }
+    .auto span { flex: 1; }
+    .auto small { display: block; color: var(--dim); font-size: 12px; }
+    .auto i { position: relative; flex: none; width: 40px; height: 24px; border-radius: 12px; background: var(--dim); transition: background .15s; }
+    .auto i::after { content: ""; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%; background: #fff; transition: transform .15s; }
+    .auto[aria-checked="true"] i { background: #0074cc; }
+    .auto[aria-checked="true"] i::after { transform: translateX(16px); }
     .tools { display: flex; justify-content: space-between; margin-top: 4px; }
     .toast { left: 50%; bottom: 84px; transform: translateX(-50%); width: max-content; max-width: calc(100vw - 32px);
       padding: 10px 14px; border-radius: 12px; }
@@ -507,12 +570,15 @@
   const list = h('ul');
   const meta = h('p', { className: 'meta' });
   const checkButton = h('button', { type: 'button', className: 'check', onclick: () => (running ? running.abort() : runCheck()) });
+  const autoNote = h('small');
+  const autoSwitch = h('button', { type: 'button', className: 'auto', role: 'switch', onclick: toggleAuto },
+    h('span', {}, 'Check when I open my DMs', autoNote), h('i'));
   const tools = h('div', { className: 'tools' },
     h('button', { type: 'button', className: 'text-btn', onclick: () => copy(getWatchlist().join('\n'), 'List copied.') }, 'Copy list'),
     h('button', { type: 'button', className: 'text-btn', onclick: () => copy(buildReport(), 'Report copied. It contains no usernames.') }, 'Copy report'));
   const panel = h('div', { className: 'panel', popover: 'auto', role: 'dialog', 'aria-label': 'Story watchlist', onbeforetoggle: onPanelToggle },
     h('div', { className: 'head' }, h('h2', {}, 'Story watchlist'), editButton, closeButton),
-    notice, form, hint, list, meta, checkButton, tools);
+    notice, form, hint, list, meta, checkButton, autoSwitch, tools);
   const toast = h('div', { className: 'toast', popover: 'manual', role: 'status' });
   const root = h('div', { className: 'root' }, bar, panel, toast);
   ringButton.popoverTargetElement = panel; // lets the browser handle outside taps, Escape and Android Back
@@ -549,6 +615,12 @@
     form.hidden = !showForm;
     hint.hidden = Boolean(watchlist.length);
     tools.hidden = !editing && !problem;
+    const auto = getAuto();
+    autoSwitch.hidden = !watchlist.length;
+    autoSwitch.setAttribute('aria-checked', String(auto.on === true));
+    autoNote.textContent = auto.stoppedBy
+      ? 'Turned off after a problem. Turn it back on when things work again.'
+      : 'At most every 3 hours and 6 times a day.';
     renderNotice(problem);
     list.replaceChildren(...statuses.map((s) => (editing ? editRow(s) : statusRow(s, now))));
     list.hidden = !watchlist.length;
@@ -758,6 +830,7 @@
       bar.hidden = false;
       bar.classList.remove('floating');
       row.insertBefore(host, button);
+      lineUpWith(button, link);
     } else if (host.isConnected && floating) {
       return;
     } else if (removals >= MAX_REMOVALS || Date.now() - inboxSince >= FLOAT_AFTER) {
@@ -770,6 +843,17 @@
     }
     applyTheme();
     render();
+  }
+
+  // Other add-ons can stretch the row too, which leaves Instagram's icon at the top. Centring it lines all of them up.
+  function lineUpWith(button, link) {
+    button.style.alignSelf = 'center';
+    const native = link.querySelector('svg')?.getBoundingClientRect().width || 24;
+    const size = Math.round(Math.max(20, Math.min(native, 28)));
+    for (const svg of bar.querySelectorAll('svg')) {
+      svg.setAttribute('width', size);
+      svg.setAttribute('height', size);
+    }
   }
 
   // Lets the popup and messages appear on pages that don't have the icons.
@@ -795,8 +879,10 @@
       delete bar.dataset.placed;
       pageObserver.observe(document.body, { childList: true, subtree: true });
       place();
+      considerAutoCheck();
     } else {
       inboxSince = 0;
+      clearTimeout(autoTimer);
       pageObserver.disconnect();
       clearTimeout(placeTimer);
       placeTimer = 0;
@@ -827,7 +913,7 @@
   GM_registerMenuCommand('Check stories now', runCheck);
   GM_registerMenuCommand('Open story watchlist', openPanel);
   GM_registerMenuCommand('Add or remove this profile', toggleThisProfile);
-  for (const key of ['watchlist', 'result', 'opened', 'problem', 'gate']) {
+  for (const key of ['watchlist', 'result', 'opened', 'problem', 'gate', 'auto']) {
     GM_addValueChangeListener(key, (_name, _old, _new, remote) => remote && render()); // changed in another tab
   }
   window.navigation?.addEventListener('currententrychange', onRoute);
@@ -835,12 +921,14 @@
   // Returning to the tab or app: Stories may have expired since the last look.
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && host.isConnected) render();
+    considerAutoCheck(); // leaving the tab or app cancels one that is still waiting
   });
   // Back/forward can restore a frozen copy of the page.
   window.addEventListener('pageshow', (event) => {
     if (!event.persisted) return;
     onRoute();
     render();
+    considerAutoCheck();
   });
   onRoute();
 })();

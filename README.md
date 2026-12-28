@@ -16,6 +16,9 @@ In the popup:
 - **Edit** adds or removes people. You can paste a username, a profile link or a whole list.
 - Tapping a person opens their profile, not the Stories viewer.
 - **Copy list** makes a backup of your watchlist.
+- **Check when I open my DMs** turns on automatic checks. It is off to begin with.
+
+With automatic checks on, opening, refreshing or coming back to your inbox can start a check after about 5 seconds, but only if the last check was at least 3 hours ago. They are quiet: only the red number changes. They can't tell you anything while Instagram is closed.
 
 Violentmonkey's own menu has three more commands: check now, open the watchlist, and add or remove the profile you are viewing.
 
@@ -31,11 +34,13 @@ Script order in Violentmonkey does not matter. Updates keep your watchlist, but 
 
 ## How it works
 
-A check downloads the Home page once in the background and reads the story list inside it. The page is never displayed and its scripts never run. Only the results for people on your watchlist are kept.
+Each check downloads the Home page once in the background and reads the story list inside it. The page is never displayed and its scripts never run. Only the results for people on your watchlist are kept.
 
 ## Safety
 
-- **One request per tap.** Checks are never automatic and never retried.
+- **One request per check.** Checks are never retried.
+- **Automatic checks are your choice.** They are off unless you turn them on, run only while you are looking at your inbox, and happen at most every 3 hours and 6 times a day. They don't run when your browser's data saver is on.
+- **Trouble turns them off.** If Instagram refuses a check, logs you out, wants account confirmation or changes its page, automatic checks stay off until you turn them back on.
 - **Limits.** At least one minute between checks, and at most 10 an hour.
 - **It backs off.** If Instagram says to slow down or refuses a check, checks pause for an hour, then longer each time. If Instagram wants you to confirm something about your account, checks stop until you resume them.
 - **It only reads.** It never likes, follows, messages or marks Stories as seen. It never reads your cookies, and it never uses or saves the login tokens inside the page.

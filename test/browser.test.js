@@ -124,6 +124,70 @@ describe('in the browser', { concurrency: 6 }, () => {
     await t.done();
   });
 
+  const oldResult = () => ({ ...goodResult(), at: Date.now() - 4 * 3600_000 });
+  const anaIsNew = () => ({ body: homeHtml([reel('ana', ago(1), 0)]) });
+  const setHidden = (page, hidden) => page.evaluate((h) => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => h });
+    document.dispatchEvent(new Event('visibilitychange'));
+  }, hidden);
+
+  test('automatic checks are off until switched on', async () => {
+    const t = await open({ saved: { watchlist: ['ana'], result: oldResult() } });
+    await t.page.waitForTimeout(6000);
+    assert.equal(t.homeRequests.length, 0);
+    await t.ring.tap();
+    const toggle = t.panel.getByRole('switch');
+    assert.equal(await toggle.getAttribute('aria-checked'), 'false');
+    await toggle.tap();
+    assert.equal(await toggle.getAttribute('aria-checked'), 'true');
+    assert.equal((await t.get('auto')).on, true);
+    await t.done();
+  });
+
+  test('automatic: one quiet check after staying in the inbox, and none on the next refresh', async () => {
+    const t = await open({ saved: { watchlist: ['ana'], auto: { on: true } }, home: anaIsNew });
+    await t.page.waitForTimeout(3000);
+    assert.equal(t.homeRequests.length, 0);
+    await t.badge.waitFor();
+    assert.equal(t.homeRequests.length, 1);
+    assert.equal(await t.toast.isVisible(), false);
+    await t.page.reload();
+    await t.page.waitForTimeout(6000);
+    assert.equal(t.homeRequests.length, 1);
+    await t.done();
+  });
+
+  test('automatic: leaving early cancels it, coming back starts the wait again', async () => {
+    const t = await open({ saved: { watchlist: ['ana'], auto: { on: true } }, home: anaIsNew });
+    await t.ring.waitFor();
+    await setHidden(t.page, true);
+    await t.page.waitForTimeout(6000);
+    assert.equal(t.homeRequests.length, 0);
+    await setHidden(t.page, false);
+    await t.badge.waitFor();
+    assert.equal(t.homeRequests.length, 1);
+    await t.done();
+  });
+
+  test('automatic: moving to a chat cancels it, and other pages never check', async () => {
+    const t = await open({ saved: { watchlist: ['ana'], auto: { on: true } } });
+    await t.ring.waitFor();
+    await t.page.evaluate(() => history.pushState({}, '', '/direct/t/123/'));
+    await t.page.waitForTimeout(6000);
+    assert.equal(t.homeRequests.length, 0);
+    await t.done();
+  });
+
+  test('automatic: trouble switches it off and the popup says so', async () => {
+    const t = await open({ saved: { watchlist: ['ana'], auto: { on: true } }, home: () => ({ status: 429, body: '' }) });
+    await t.dot.waitFor();
+    assert.equal(await t.toast.isVisible(), false);
+    await t.ring.tap();
+    await t.panel.getByText('Turned off after a problem').waitFor();
+    assert.equal(await t.panel.getByRole('switch').getAttribute('aria-checked'), 'false');
+    await t.done();
+  });
+
   test('a failed check keeps the last results and says what went wrong', async () => {
     const t = await open({ saved: { watchlist: ['ana', 'ben'], result: goodResult() }, home: () => ({ body: homeHtml(null) }) });
     assert.equal(await t.badge.textContent(), '2');
@@ -222,6 +286,22 @@ describe('in the browser', { concurrency: 6 }, () => {
     }
     await t.page.locator('.bar.floating').waitFor();
     await t.done();
+  });
+
+  test('lines up with the "New message" icon, whatever the header layout', async () => {
+    const middle = async (locator) => { const box = await locator.boundingBox(); return box.y + box.height / 2; };
+    for (const align of ['center', 'stretch', 'flex-start']) {
+      for (const other of ['', '<i id="other" style="align-self:center;width:24px;height:40px"></i>']) { // another add-on's icon
+        const t = await open({ header: `<header style="display:flex;align-items:center;height:60px"><b style="flex:1">me</b>
+          <div style="display:flex;align-items:${align}">${other}<div><a href="/direct/new/" style="display:block">
+          <svg id="native" width="26" height="26" style="display:block"></svg></a></div></div></header>` });
+        await t.ring.waitFor();
+        const icons = [t.page.locator('#native'), t.ring.locator('svg'), t.refresh.locator('svg'), ...(other ? [t.page.locator('#other')] : [])];
+        for (const icon of icons) assert.ok(Math.abs(await middle(icon) - 30) <= 1, `${align} ${other}`);
+        assert.equal((await t.ring.locator('svg').boundingBox()).width, 26);
+        await t.done();
+      }
+    }
   });
 
   test('menu commands work on a profile, away from the inbox', async () => {

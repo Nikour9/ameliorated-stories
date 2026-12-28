@@ -18,13 +18,21 @@ test('makes network requests in exactly one place, and only a plain GET of Home'
   }
 });
 
-test('only starts a check from a tap or a menu command', () => {
+test('only starts a check from a tap, a menu command or the limited automatic check', () => {
   const uses = code.split('\n').filter((line) => /\brunCheck\b/.test(line)).map((line) => line.trim());
-  assert.equal(uses.length, 4, uses.join('\n'));
-  assert.ok(uses.some((l) => l.startsWith('async function runCheck()')));
+  assert.equal(uses.length, 5, uses.join('\n'));
+  assert.ok(uses.some((l) => l.startsWith('async function runCheck(')));
+  assert.ok(uses.includes('if (canAutoCheck()) runCheck({ automatic: true });'));
   assert.equal(uses.filter((l) => /onclick:/.test(l)).length, 2);
   assert.ok(uses.some((l) => l.startsWith("GM_registerMenuCommand('Check stories now'")));
   assert.doesNotMatch(code, /setInterval/);
+});
+
+test('automatic checks keep their limits', () => {
+  assert.match(code, /const AUTO_GAP = 3 \* HOUR;/);
+  assert.match(code, /const AUTO_MAX_PER_DAY = 6;/);
+  assert.match(code, /const AUTO_DELAY = 5 \* 1000;/);
+  assert.match(code, /return isInbox\(\) && !document\.hidden && /);
 });
 
 test('never touches cookies, tokens, navigation or unsafe HTML', () => {
