@@ -288,6 +288,22 @@ describe('in the browser', { concurrency: 6 }, () => {
     await t.done();
   });
 
+  test('lines up with the "New message" icon, whatever the header layout', async () => {
+    const middle = async (locator) => { const box = await locator.boundingBox(); return box.y + box.height / 2; };
+    for (const align of ['center', 'stretch', 'flex-start']) {
+      for (const other of ['', '<i id="other" style="align-self:center;width:24px;height:40px"></i>']) { // another add-on's icon
+        const t = await open({ header: `<header style="display:flex;align-items:center;height:60px"><b style="flex:1">me</b>
+          <div style="display:flex;align-items:${align}">${other}<div><a href="/direct/new/" style="display:block">
+          <svg id="native" width="26" height="26" style="display:block"></svg></a></div></div></header>` });
+        await t.ring.waitFor();
+        const icons = [t.page.locator('#native'), t.ring.locator('svg'), t.refresh.locator('svg'), ...(other ? [t.page.locator('#other')] : [])];
+        for (const icon of icons) assert.ok(Math.abs(await middle(icon) - 30) <= 1, `${align} ${other}`);
+        assert.equal((await t.ring.locator('svg').boundingBox()).width, 26);
+        await t.done();
+      }
+    }
+  });
+
   test('menu commands work on a profile, away from the inbox', async () => {
     const t = await open({ url: 'https://www.instagram.com/dora/' });
     assert.equal(await t.ring.count(), 0);

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Story Watchlist Add-on (for Instagram Ameliorated)
 // @namespace    local.ig.story.watchlist.addon
-// @version      2.1.0
+// @version      2.1.1
 // @description  Check from your DMs whether a short list of people have new Stories, without opening the Home feed.
 // @author       Nikour9
 // @license      GPL-3.0
@@ -32,7 +32,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '2.1.0';
+  const VERSION = '2.1.1';
   const MINUTE = 60 * 1000;
   const HOUR = 60 * MINUTE;
   const DAY = 24 * HOUR;
@@ -456,10 +456,11 @@
   // ---------------------------------------------------------------------------
 
   const CSS = `
-    :host { all: initial; display: inline-flex; align-self: center; flex: none; color: inherit; }
+    /* No height of its own: the tap areas are taller than Instagram's icons and would stretch its header row. */
+    :host { all: initial; display: inline-flex; align-items: center; height: 0; align-self: center; flex: none; color: inherit; }
     * { box-sizing: border-box; }
     [hidden] { display: none !important; }
-    .root { --bg: #fff; --fg: #0f1419; --dim: #5f6771; --line: #dfe2e6; --soft: #f1f3f5;
+    .root { display: flex; --bg: #fff; --fg: #0f1419; --dim: #5f6771; --line: #dfe2e6; --soft: #f1f3f5;
       --blue: #0074cc; --red: #e0233a; --warn-bg: #fff4dc; --warn-fg: #6b4500;
       font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: inherit; }
     .root[data-theme="dark"] { --bg: #1b1d21; --fg: #f3f4f6; --dim: #a5abb4; --line: #363a41; --soft: #282b31;
@@ -829,6 +830,7 @@
       bar.hidden = false;
       bar.classList.remove('floating');
       row.insertBefore(host, button);
+      lineUpWith(button, link);
     } else if (host.isConnected && floating) {
       return;
     } else if (removals >= MAX_REMOVALS || Date.now() - inboxSince >= FLOAT_AFTER) {
@@ -841,6 +843,17 @@
     }
     applyTheme();
     render();
+  }
+
+  // Other add-ons can stretch the row too, which leaves Instagram's icon at the top. Centring it lines all of them up.
+  function lineUpWith(button, link) {
+    button.style.alignSelf = 'center';
+    const native = link.querySelector('svg')?.getBoundingClientRect().width || 24;
+    const size = Math.round(Math.max(20, Math.min(native, 28)));
+    for (const svg of bar.querySelectorAll('svg')) {
+      svg.setAttribute('width', size);
+      svg.setAttribute('height', size);
+    }
   }
 
   // Lets the popup and messages appear on pages that don't have the icons.
