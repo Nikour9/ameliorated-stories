@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Story Watchlist Add-on (for Instagram Ameliorated)
 // @namespace    local.ig.story.watchlist.addon
-// @version      2.1.1
+// @version      2.2.0
 // @description  Check from your DMs whether a short list of people have new Stories, without opening the Home feed.
 // @author       Nikour9
 // @license      GPL-3.0
@@ -26,13 +26,14 @@
 //   - Automatic checks are off unless you turn them on. Even then they only happen while you are looking
 //     at your inbox, at most every 3 hours and 6 times a day, and any trouble turns them off again.
 //   - Never reads cookies, never uses or saves login tokens, never likes, follows, messages or marks as seen.
+//   - Loads no pictures: Instagram could see which ones, and work out who is on your list.
 //   - Runs isolated from Instagram's own scripts, and keeps its data in the userscript manager.
 //   - Stops by itself when Instagram says to slow down or asks for account confirmation.
 
 (function () {
   'use strict';
 
-  const VERSION = '2.1.1';
+  const VERSION = '2.2.0';
   const MINUTE = 60 * 1000;
   const HOUR = 60 * MINUTE;
   const DAY = 24 * HOUR;
@@ -43,6 +44,7 @@
   const AUTO_MAX_PER_DAY = 6;
   const AUTO_DELAY = 5 * 1000;     // how long you must stay in the inbox first
   const HOME_URL = 'https://www.instagram.com/';
+  const ENDS_SOON = 3 * HOUR;      // label new Stories with less time left than this
   const FETCH_TIMEOUT = 30 * 1000;
   const PLACE_DELAY = 300;         // how often page changes may trigger a look at the header
   const FLOAT_AFTER = 6 * 1000;    // no "New message" button by then: float instead
@@ -145,6 +147,8 @@
         latest,
         seen: 'seen' in item ? (Number(item.seen) || 0) * 1000 : null,
         muted: Boolean(item.muted),
+        count: Number.isInteger(item.media_count) && item.media_count > 0 ? item.media_count : null,
+        closeFriends: item.has_besties_media === true,
       };
     }
     return { total: everyone.size, stories };
@@ -186,6 +190,8 @@
       const { total, stories } = readTray(items, watchlist);
       facts.items = items.length;
       facts.readable = total;
+      facts.counts = items.some((item) => item?.media_count > 0);
+      facts.closeFriends = items.some((item) => typeof item?.has_besties_media === 'boolean');
       if (items.length && !total) return result('bad_tray');
       return result('ok', { total, stories });
     }
@@ -225,13 +231,24 @@
   // A bad connection isn't one: it just waits for the next turn.
   const AUTO_STOPPERS = ['rate_limited', 'blocked', 'login', 'challenge', 'no_tray', 'bad_tray'];
 
-  // Whether an automatic check is allowed now. auto is { on, starts, stoppedBy }.
-  function autoDue(auto, gate, result, now) {
-    if (auto.on !== true || !gateStatus(gate, now).open) return false;
+  // When the limits next allow an automatic check, or null while checks wait for the user.
+  // auto is { on, starts, stoppedBy }.
+  function autoNextAt(auto, gate, result, now) {
+    const status = gateStatus(gate, now);
+    if (status.reason === 'challenge') return null;
     // Times in the future mean the phone's clock changed, so they are ignored.
     const past = [gate.last, result?.at, ...(gate.starts || []), ...(auto.starts || [])].filter((t) => t <= now);
-    if (now - Math.max(0, ...past) < AUTO_GAP) return false;
-    return autoStartsToday(auto, now).length < AUTO_MAX_PER_DAY;
+    const today = autoStartsToday(auto, now);
+    return Math.max(
+      past.length ? Math.max(...past) + AUTO_GAP : 0,
+      today.length >= AUTO_MAX_PER_DAY ? Math.min(...today) + DAY : 0,
+      status.until || 0,
+    );
+  }
+
+  function autoDue(auto, gate, result, now) {
+    const next = autoNextAt(auto, gate, result, now);
+    return auto.on === true && next !== null && next <= now;
   }
 
   const autoStartsToday = (auto, now) => (auto.starts || []).filter((t) => t <= now && now - t < DAY);
@@ -245,10 +262,11 @@
     if (!result?.checked?.includes(name)) return { kind: 'unchecked' };
     const story = result.stories?.[name];
     if (!story || now - story.latest >= DAY) return { kind: 'none' };
-    const { latest, seen, muted } = story;
-    if ((opened?.[name] || 0) >= latest) return { kind: 'opened', latest, muted };
-    if (seen === null) return { kind: 'has', latest, muted };
-    return { kind: latest > seen ? 'new' : 'seen', latest, muted };
+    const { latest, seen, muted, count, closeFriends } = story;
+    const details = { latest, muted, count, closeFriends };
+    if ((opened?.[name] || 0) >= latest) return { kind: 'opened', ...details };
+    if (seen === null) return { kind: 'has', ...details };
+    return { kind: latest > seen ? 'new' : 'seen', ...details };
   }
 
   const KIND_ORDER = ['new', 'has', 'opened', 'seen', 'none', 'unchecked'];
@@ -270,6 +288,18 @@
     return hours < 24 ? `${hours}h ago` : `${Math.floor(hours / 24)}d ago`;
   }
 
+  // Time until a Story disappears, or null when there is plenty left.
+  function formatLeft(latest, now) {
+    const left = latest + DAY - now;
+    if (left <= 0 || left >= ENDS_SOON) return null;
+    return left < HOUR ? `${Math.max(1, Math.floor(left / MINUTE))}m` : `${Math.floor(left / HOUR)}h`;
+  }
+
+  function formatClock(then, now) {
+    const time = new Date(then).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    return new Date(then).toDateString() === new Date(now).toDateString() ? time : `${time} tomorrow`;
+  }
+
   function formatWait(ms) {
     const seconds = Math.max(1, Math.ceil(ms / 1000));
     return seconds < 100 ? `${seconds}s` : `${Math.ceil(seconds / 60)} min`;
@@ -278,7 +308,8 @@
   if (typeof module === 'object' && module && module.exports) {
     module.exports = {
       parseUsernames, profileFromPath, storyOwnerFromPath, extractTray, readTray, readHome,
-      gateStatus, gateAfter, autoDue, autoAfter, storyStatus, listStatuses, formatAgo, formatWait,
+      gateStatus, gateAfter, autoDue, autoNextAt, autoAfter, storyStatus, listStatuses,
+      formatAgo, formatWait, formatLeft, formatClock,
     };
     return;
   }
@@ -444,6 +475,7 @@
       `Result: ${report.code} (HTTP ${f.status ?? '-'}, page: ${f.page ?? '-'})`,
       `Page: ${f.kb ?? '-'} KB, ${f.blocks ?? '-'} data blocks, story key present: ${f.hasKey ?? '-'}`,
       `Story list: ${f.items ?? '-'} entries, ${f.readable ?? '-'} readable`,
+      `Extras: story counts ${f.counts ?? '-'}, close friends ${f.closeFriends ?? '-'}`,
       `Started: ${report.automatic ? 'automatically' : 'by hand'}, automatic checks ${getAuto().on ? 'on' : 'off'}`,
       `Took: ${(report.ms / 1000).toFixed(1)}s at ${new Date(report.at).toISOString()}`,
       `Browser: ${navigator.userAgent}`,
@@ -461,10 +493,10 @@
     * { box-sizing: border-box; }
     [hidden] { display: none !important; }
     .root { display: flex; --bg: #fff; --fg: #0f1419; --dim: #5f6771; --line: #dfe2e6; --soft: #f1f3f5;
-      --blue: #0074cc; --red: #e0233a; --warn-bg: #fff4dc; --warn-fg: #6b4500;
+      --blue: #0074cc; --red: #e0233a; --warn-bg: #fff4dc; --warn-fg: #6b4500; --warn-text: #9a5b00; --ring-off: #c3c8ce;
       font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: inherit; }
     .root[data-theme="dark"] { --bg: #1b1d21; --fg: #f3f4f6; --dim: #a5abb4; --line: #363a41; --soft: #282b31;
-      --blue: #4aa8f5; --red: #ff4d62; --warn-bg: #3a2d12; --warn-fg: #ffd68a; }
+      --blue: #4aa8f5; --red: #ff4d62; --warn-bg: #3a2d12; --warn-fg: #ffd68a; --warn-text: #ffb84d; --ring-off: #545a63; }
     button { font: inherit; color: inherit; background: none; border: 0; padding: 0; margin: 0;
       cursor: pointer; -webkit-tap-highlight-color: transparent; }
     :focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; border-radius: 8px; }
@@ -499,9 +531,18 @@
     ul { list-style: none; margin: 0 0 8px; padding: 0; }
     li { border-top: 1px solid var(--line); }
     li:first-child { border-top: 0; }
-    .row { display: flex; align-items: center; gap: 10px; min-height: 44px; color: inherit; text-decoration: none; }
+    .row { display: flex; align-items: center; gap: 10px; min-height: 52px; color: inherit; text-decoration: none; }
     .who { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-    .state { color: var(--dim); font-size: 13px; white-space: nowrap; }
+    .state { color: var(--dim); font-size: 13px; white-space: nowrap; text-align: right; }
+    small { display: block; color: var(--dim); font-size: 12px; font-weight: 400; }
+    .state .soon { color: var(--warn-text); font-weight: 650; }
+    .face { flex: none; width: 40px; height: 40px; padding: 4px; border-radius: 50%; }
+    .face::before { content: attr(data-letter); display: grid; place-items: center; height: 100%; border-radius: 50%;
+      background: hsl(var(--hue) 45% 32%); color: #fff; font-size: 15px; font-weight: 650; text-transform: uppercase;
+      box-shadow: 0 0 0 2px var(--bg); }
+    .seen .face, .opened .face, .has .face { background: var(--ring-off); }
+    .new .face { background: linear-gradient(45deg, #f9a13a, #e1306c 55%, #9b36b7); }
+    .new.close-friends .face { background: #1fa855; }
     .new .who { font-weight: 650; }
     .new .state { color: var(--red); font-weight: 650; }
     .meta { margin: 0 0 10px; color: var(--dim); font-size: 12px; }
@@ -509,7 +550,6 @@
     .check:disabled { background: var(--soft); color: var(--dim); cursor: default; }
     .auto { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 52px; margin-top: 8px; text-align: left; }
     .auto span { flex: 1; }
-    .auto small { display: block; color: var(--dim); font-size: 12px; }
     .auto i { position: relative; flex: none; width: 40px; height: 24px; border-radius: 12px; background: var(--dim); transition: background .15s; }
     .auto i::after { content: ""; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%; background: #fff; transition: transform .15s; }
     .auto[aria-checked="true"] i { background: #0074cc; }
@@ -618,9 +658,7 @@
     const auto = getAuto();
     autoSwitch.hidden = !watchlist.length;
     autoSwitch.setAttribute('aria-checked', String(auto.on === true));
-    autoNote.textContent = auto.stoppedBy
-      ? 'Turned off after a problem. Turn it back on when things work again.'
-      : 'At most every 3 hours and 6 times a day.';
+    autoNote.textContent = describeAuto(auto, result, now);
     renderNotice(problem);
     list.replaceChildren(...statuses.map((s) => (editing ? editRow(s) : statusRow(s, now))));
     list.hidden = !watchlist.length;
@@ -647,15 +685,38 @@
     }
   }
 
-  function statusRow({ name, kind, latest, muted }, now) {
+  function describeAuto(auto, result, now) {
+    if (auto.stoppedBy) return 'Turned off after a problem. Turn it back on when things work again.';
+    if (!auto.on) return 'At most every 3 hours and 6 times a day.';
+    if (navigator.connection?.saveData) return 'Waiting, because data saver is on.';
+    const next = autoNextAt(auto, getGate(), result, now);
+    if (next === null) return 'Waiting until you resume checks.';
+    if (next <= now) return 'Ready for the next time you open or return to your inbox.';
+    return `Next automatic check after ${formatClock(next, now)}.`;
+  }
+
+  // The same person always gets the same colour.
+  const hueOf = (name) => [...name].reduce((sum, letter) => (sum * 31 + letter.charCodeAt(0)) % 360, 7);
+
+  function face(name) {
+    const el = h('span', { className: 'face', 'aria-hidden': 'true', 'data-letter': /[a-z0-9]/.exec(name)?.[0] || '@' });
+    el.style.setProperty('--hue', hueOf(name));
+    return el;
+  }
+
+  function statusRow({ name, kind, latest, muted, count, closeFriends }, now) {
     const age = latest ? formatAgo(latest, now) : '';
     const text = {
       new: `New, ${age}`, has: `Has a story, ${age}`, opened: 'Opened', seen: 'Seen', none: 'No story', unchecked: 'Not checked yet',
     }[kind];
-    return h('li', { className: kind },
+    const details = latest && [count && `${count} ${count === 1 ? 'story' : 'stories'}`, closeFriends && 'Close Friends', muted && 'Muted']
+      .filter(Boolean).join(', ');
+    const left = kind === 'new' || kind === 'has' ? formatLeft(latest, now) : null;
+    return h('li', { className: `${kind}${closeFriends ? ' close-friends' : ''}` },
       h('a', { className: 'row', href: `https://www.instagram.com/${name}/` },
-        h('span', { className: 'who' }, `@${name}${muted ? ' (muted)' : ''}`),
-        h('span', { className: 'state' }, text)));
+        face(name),
+        h('span', { className: 'who' }, `@${name}`, details ? h('small', {}, details) : null),
+        h('span', { className: 'state' }, text, left ? h('small', { className: 'soon' }, `Ends in ${left}`) : null)));
   }
 
   function editRow({ name }) {

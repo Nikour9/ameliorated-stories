@@ -11,6 +11,8 @@ Two icons sit beside the **New message** button in your inbox:
 - **Ring:** opens your watchlist. A red number shows how many people have a Story you haven't seen.
 - **Refresh:** checks now. You stay in your DMs, and a short message shows the result. An orange dot means the last check failed. Open the ring to see why.
 
+Each person in the popup has a coloured initial with a ring: bright for new Stories, green for new Close Friends Stories, grey once seen. You may also see how many Stories they have, and "Ends in 2h" when new Stories are about to disappear.
+
 In the popup:
 
 - **Edit** adds or removes people. You can paste a username, a profile link or a whole list.
@@ -18,7 +20,7 @@ In the popup:
 - **Copy list** makes a backup of your watchlist.
 - **Check when I open my DMs** turns on automatic checks. It is off to begin with.
 
-With automatic checks on, opening, refreshing or coming back to your inbox can start a check after about 5 seconds, but only if the last check was at least 3 hours ago. They are quiet: only the red number changes. They can't tell you anything while Instagram is closed.
+With automatic checks on, opening, refreshing or coming back to your inbox can start a check after about 5 seconds, but only if the last check was at least 3 hours ago. The popup shows when the next one can happen. They are quiet: only the red number changes. They can't tell you anything while Instagram is closed.
 
 Violentmonkey's own menu has three more commands: check now, open the watchlist, and add or remove the profile you are viewing.
 
@@ -44,7 +46,7 @@ Each check downloads the Home page once in the background and reads the story li
 - **Limits.** At least one minute between checks, and at most 10 an hour.
 - **It backs off.** If Instagram says to slow down or refuses a check, checks pause for an hour, then longer each time. If Instagram wants you to confirm something about your account, checks stop until you resume them.
 - **It only reads.** It never likes, follows, messages or marks Stories as seen. It never reads your cookies, and it never uses or saves the login tokens inside the page.
-- **Your list stays private.** It is stored inside Violentmonkey, where Instagram's scripts can't read it, and never in this repository.
+- **Your list stays private.** It is stored inside Violentmonkey, where Instagram's scripts can't read it, and never in this repository. The popup shows initials instead of profile pictures, because loading pictures could show Instagram who is on your list.
 
 Tests check these rules on every change.
 

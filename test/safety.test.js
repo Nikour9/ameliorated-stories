@@ -42,6 +42,10 @@ test('never touches cookies, tokens, navigation or unsafe HTML', () => {
   }
 });
 
+test('loads no pictures, which would show Instagram who is on the list', () => {
+  for (const banned of [/['"`<]img\b/, /profile_pic/, /url\(/, /\.src\b/, /<video/]) assert.doesNotMatch(code, banned);
+});
+
 test('asks for the least access it can', () => {
   assert.deepEqual(meta('match'), ['https://www.instagram.com/*']);
   assert.deepEqual(meta('inject-into'), ['content']);
