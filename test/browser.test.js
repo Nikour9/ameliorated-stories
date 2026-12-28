@@ -1,0 +1,245 @@
+// Runs the real script in Chromium against a fake Instagram. Nothing here can reach the internet.
+// Needs a browser: npx playwright-core install chromium-headless-shell (or set CHROMIUM_PATH).
+const { describe, test, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { chromium } = require('playwright-core');
+const { homeHtml, reel } = require('./fixtures.js');
+
+const SCRIPT = fs.readFileSync(path.join(__dirname, '../ig-story-watchlist.user.js'), 'utf8');
+const INBOX = 'https://www.instagram.com/direct/inbox/';
+const ago = (hours) => Math.floor(Date.now() / 1000 - hours * 3600);
+
+// Stands in for Instagram Ameliorated: redirects Home and rescans the page on every change.
+// Set COMPANION_SCRIPT to a downloaded copy to test against the real one.
+const COMPANION = process.env.COMPANION_SCRIPT ? fs.readFileSync(process.env.COMPANION_SCRIPT, 'utf8') : `
+  const go = () => { if (location.pathname === '/') location.replace('${INBOX}'); };
+  go(); new MutationObserver(go).observe(document.documentElement, { childList: true, subtree: true });`;
+
+// Violentmonkey's storage, plus an open shadow root so the tests can see inside.
+const SHIM = `
+  const GM_getValue = (k, d) => { const v = localStorage.getItem('gm:' + k); return v === null ? d : JSON.parse(v); };
+  const GM_setValue = (k, v) => localStorage.setItem('gm:' + k, JSON.stringify(v));
+  const GM_addValueChangeListener = (k, f) => addEventListener('storage', (e) => e.key === 'gm:' + k && f(k, null, null, true));
+  const GM_registerMenuCommand = (name, f) => { (window.menu ||= {})[name] = f; };
+  const attach = Element.prototype.attachShadow;
+  Element.prototype.attachShadow = function () { return attach.call(this, { mode: 'open' }); };`;
+
+const HEADER = '<header style="display:flex"><b style="flex:1">me</b><div id="row" style="display:flex"><div><a href="/direct/new/" style="display:block;width:24px;height:24px">+</a></div></div></header>';
+
+let browser;
+before(async () => { browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || undefined }); });
+after(() => browser?.close());
+
+async function open({ home = () => ({ body: homeHtml([]) }), saved = {}, header = HEADER, bg = '#fff', url = INBOX } = {}) {
+  const context = await browser.newContext({ viewport: { width: 360, height: 740 }, hasTouch: true, isMobile: true });
+  context.setDefaultTimeout(10_000);
+  const homeRequests = [];
+  await context.route('**/*', async (route) => {
+    const request = route.request();
+    const { pathname, hostname } = new URL(request.url());
+    if (hostname !== 'www.instagram.com') return route.abort();
+    if (pathname === '/') {
+      homeRequests.push({ type: request.resourceType(), method: request.method() });
+      const answer = await home(homeRequests.length);
+      return route.fulfill({ contentType: 'text/html', ...answer }).catch(() => {});
+    }
+    return route.fulfill({
+      contentType: 'text/html',
+      body: `<!doctype html><html><head><meta name="viewport" content="width=device-width"><script>${COMPANION}</script></head>
+        <body style="margin:0;background:${bg}">${header}<main style="height:600px">chats</main><script>${SHIM}\n${SCRIPT}</script></body></html>`,
+    });
+  });
+  await context.addInitScript((data) => {
+    if (localStorage.getItem('seeded')) return;
+    localStorage.setItem('seeded', '1');
+    for (const [k, v] of Object.entries(data)) localStorage.setItem(`gm:${k}`, JSON.stringify(v));
+  }, saved);
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto(url);
+  return {
+    page, homeRequests, errors,
+    ring: page.getByRole('button', { name: /^Story watchlist/ }),
+    refresh: page.getByRole('button', { name: /^Check(ing)? stories/ }),
+    panel: page.locator('.panel'), badge: page.locator('.badge'), toast: page.locator('.toast'), dot: page.locator('.dot'),
+    get: (key) => page.evaluate((k) => JSON.parse(localStorage.getItem(`gm:${k}`)), key),
+    done: async () => { assert.deepEqual(errors, []); await context.close(); },
+  };
+}
+
+const goodResult = () => ({
+  at: Date.now() - 600_000, total: 9, checked: ['ana', 'ben'],
+  stories: { ana: { latest: ago(1) * 1000, seen: 0 }, ben: { latest: ago(2) * 1000, seen: 0 } },
+});
+
+describe('in the browser', { concurrency: 6 }, () => {
+  test('first run: guides you to add people, and accepts a pasted v1 list', async () => {
+    const t = await open();
+    await t.ring.tap();
+    await t.panel.getByText('Add the people whose Stories').waitFor();
+    assert.equal(await t.panel.getByRole('button', { name: 'Check now' }).isDisabled(), true);
+    await t.page.getByRole('textbox').fill('"ana", "@Ben", ');
+    await t.page.getByRole('button', { name: 'Add', exact: true }).tap();
+    await t.panel.getByText('Added 2 people.').waitFor();
+    assert.deepEqual(await t.get('watchlist'), ['ana', 'ben']);
+    assert.equal(t.homeRequests.length, 0);
+    await t.done();
+  });
+
+  test('a check stays in DMs, sends one request, and shows who is new', async () => {
+    const t = await open({
+      saved: { watchlist: ['ana', 'ben', 'cy'] },
+      home: () => ({ body: homeHtml([reel('ana', ago(1), 0), reel('ben', ago(2), ago(1)), reel('stranger', ago(1), 0)]) }),
+    });
+    await t.refresh.tap();
+    await t.toast.getByText('New: @ana').waitFor();
+    assert.equal(await t.badge.textContent(), '1');
+    assert.equal(t.page.url(), INBOX);
+    assert.deepEqual(t.homeRequests, [{ type: 'fetch', method: 'GET' }]);
+    await t.ring.tap();
+    assert.deepEqual(await t.panel.locator('.row').allInnerTexts().then((r) => r.map((x) => x.replace(/\s+/g, ' '))),
+      ['@ana New, 1h ago', '@ben Seen', '@cy No story']);
+    assert.doesNotMatch(JSON.stringify(await t.get('result')), /stranger/);
+    await t.done();
+  });
+
+  test('nothing is requested until you tap', async () => {
+    const t = await open({ saved: { watchlist: ['ana'], result: goodResult() } });
+    await t.ring.tap();
+    await t.page.waitForTimeout(1500);
+    assert.equal(t.homeRequests.length, 0);
+    await t.done();
+  });
+
+  test('tapping again too soon explains the wait instead of asking Instagram again', async () => {
+    const t = await open({ saved: { watchlist: ['ana'] } });
+    await t.refresh.tap();
+    await t.toast.getByText('No new stories').waitFor();
+    await t.refresh.tap();
+    await t.panel.getByText(/Check again in \d+s/).waitFor();
+    assert.equal(t.homeRequests.length, 1);
+    await t.done();
+  });
+
+  test('a failed check keeps the last results and says what went wrong', async () => {
+    const t = await open({ saved: { watchlist: ['ana', 'ben'], result: goodResult() }, home: () => ({ body: homeHtml(null) }) });
+    assert.equal(await t.badge.textContent(), '2');
+    await t.refresh.tap();
+    await t.toast.getByText('story list was missing').waitFor();
+    assert.equal(await t.badge.textContent(), '2');
+    assert.equal(await t.dot.isVisible(), true);
+    await t.ring.tap();
+    await t.panel.getByRole('button', { name: 'Copy report' }).waitFor();
+    await t.done();
+  });
+
+  test('stops when Instagram says to slow down', async () => {
+    const t = await open({ saved: { watchlist: ['ana'] }, home: () => ({ status: 429, body: '' }) });
+    await t.refresh.tap();
+    await t.toast.getByText('asked to slow down').waitFor();
+    await t.ring.tap();
+    await t.panel.getByText(/Check again in (59|60) min/).waitFor();
+    await t.done();
+  });
+
+  test('stops until you resume when Instagram wants account confirmation', async () => {
+    const t = await open({ saved: { watchlist: ['ana'] }, home: () => ({ body: '{"routePath":"\\/challenge\\/"}' }) });
+    await t.refresh.tap();
+    await t.toast.getByText('confirm something').waitFor();
+    await t.ring.tap();
+    await t.panel.getByRole('button', { name: 'Checks are paused' }).waitFor();
+    await t.panel.getByRole('button', { name: /resume checks/ }).tap();
+    assert.equal((await t.get('gate')).confirm, false);
+    await t.done();
+  });
+
+  test('a running check can be cancelled', async () => {
+    const t = await open({ saved: { watchlist: ['ana'], result: goodResult() }, home: () => new Promise((r) => setTimeout(r, 3000, { body: '' })) });
+    await t.ring.tap();
+    await t.panel.getByRole('button', { name: 'Check now' }).tap();
+    await t.panel.getByRole('button', { name: /tap to cancel/ }).tap();
+    await t.panel.getByText(/Check again in/).waitFor();
+    assert.equal(await t.badge.textContent(), '1');
+    assert.equal(await t.get('problem'), null);
+    await t.done();
+  });
+
+  test('opening someone\'s story clears them without a new check', async () => {
+    const t = await open({ saved: { watchlist: ['ana', 'ben'], result: goodResult() } });
+    await t.page.evaluate(() => history.pushState({}, '', '/stories/ana/123/'));
+    await t.page.waitForFunction(() => localStorage.getItem('gm:opened')?.includes('ana'));
+    await t.page.evaluate((u) => history.pushState({}, '', u), INBOX);
+    await t.badge.waitFor();
+    assert.equal(await t.badge.textContent(), '1');
+    assert.equal(t.homeRequests.length, 0);
+    await t.done();
+  });
+
+  test('removing someone can be undone, and typing survives the countdown', async () => {
+    const t = await open({ saved: { watchlist: ['ana', 'ben'], gate: { starts: [Date.now() - 5000] } } });
+    await t.ring.tap();
+    await t.panel.getByRole('button', { name: 'Edit' }).tap();
+    await t.page.getByRole('textbox').pressSequentially('carol', { delay: 300 });
+    assert.equal(await t.page.getByRole('textbox').inputValue(), 'carol');
+    await t.panel.getByRole('button', { name: 'Remove ana' }).tap();
+    assert.deepEqual(await t.get('watchlist'), ['ben']);
+    await t.panel.getByRole('button', { name: 'Undo' }).tap();
+    assert.deepEqual((await t.get('watchlist')).sort(), ['ana', 'ben']);
+    await t.done();
+  });
+
+  test('the popup fits the screen, follows dark mode, and closes on an outside tap or Escape', async () => {
+    const t = await open({ bg: '#000', saved: { watchlist: Array.from({ length: 40 }, (_, i) => `person_${i}`), result: goodResult() } });
+    await t.ring.tap();
+    const box = await t.panel.boundingBox();
+    assert.ok(box.x >= 0 && box.x + box.width <= 360 && box.y >= 0 && box.y + box.height <= 740, JSON.stringify(box));
+    assert.equal(await t.page.locator('.root').getAttribute('data-theme'), 'dark');
+    await t.page.touchscreen.tap(5, 735);
+    await t.panel.waitFor({ state: 'hidden' });
+    await t.ring.tap();
+    await t.page.keyboard.press('Escape');
+    await t.panel.waitFor({ state: 'hidden' });
+    await t.done();
+  });
+
+  test('floats when the "New message" button is gone', async () => {
+    const t = await open({ header: '<header>changed</header>', saved: { watchlist: ['ana'], result: goodResult() } });
+    await t.page.locator('.bar.floating').waitFor({ timeout: 9000 });
+    await t.ring.tap();
+    await t.panel.getByText('@ana').waitFor();
+    await t.done();
+  });
+
+  test('comes back when Instagram redraws the header, then floats if it keeps happening', async () => {
+    const t = await open({ saved: { watchlist: ['ana'] } });
+    await t.ring.waitFor();
+    for (let i = 0; i < 6; i += 1) { // five times back into the header, then it gives up on it
+      await t.page.evaluate(() => { const row = document.getElementById('row'); row.replaceChildren(row.lastElementChild); });
+      await t.ring.waitFor({ state: 'visible' });
+    }
+    await t.page.locator('.bar.floating').waitFor();
+    await t.done();
+  });
+
+  test('menu commands work on a profile, away from the inbox', async () => {
+    const t = await open({ url: 'https://www.instagram.com/dora/' });
+    assert.equal(await t.ring.count(), 0);
+    await t.page.evaluate(() => window.menu['Add or remove this profile']());
+    await t.toast.getByText('Added @dora').waitFor();
+    assert.deepEqual(await t.get('watchlist'), ['dora']);
+    await t.page.evaluate(() => window.menu['Open story watchlist']());
+    await t.panel.getByText('@dora').waitFor();
+    await t.done();
+  });
+
+  test('removes the usernames v1 left where Instagram could read them', async () => {
+    const t = await open();
+    await t.page.evaluate(() => { localStorage.setItem('ig_story_addon_state', '{}'); localStorage.removeItem('gm:v1Removed'); });
+    await t.page.reload();
+    assert.equal(await t.page.evaluate(() => localStorage.getItem('ig_story_addon_state')), null);
+    await t.done();
+  });
+});

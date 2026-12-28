@@ -1,0 +1,12 @@
+{
+  "name": "ig-story-watchlist",
+  "private": true,
+  "license": "GPL-3.0",
+  "scripts": {
+    "test": "node --test test/rules.test.js test/safety.test.js test/browser.test.js",
+    "test:fast": "node --test test/rules.test.js test/safety.test.js"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.0.0"
+  }
+}

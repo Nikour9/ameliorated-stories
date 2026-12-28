@@ -1,53 +1,66 @@
-# IG Story Watchlist Add-on
+# IG Story Watchlist
 
-A lightweight, passive Violentmonkey userscript that adds a manual **Story Watchlist** notifier to Instagram's DMs inbox (`/direct/inbox/`). It is designed to run alongside the auto-updating [Instagram Ameliorated (Mobile)](https://greasyfork.org/) userscript without modifying or breaking it.
+A small userscript that tells you, from your Instagram DMs, whether the few people you care about have new Stories. You never open the Home feed.
 
-## Why This Exists
+It is made for people who use [Instagram Ameliorated (Mobile)](https://greasyfork.org/scripts/569333-instagram-ameliorated-mobile), which sends Home straight to DMs and so hides the Stories bar. It also works without it.
 
-`Instagram Ameliorated (Mobile)` keeps Instagram distraction-free by redirecting the Home feed (`/`) straight to DMs (`/direct/inbox/`). That also hides the Stories tray. This add-on bridges the gap with a tiny floating **Stories** pill on your inbox: tap **↻** to briefly scan Instagram's own story-tray payload behind a dark shield, then automatically bounce back to DMs with a badge showing which accounts on your watchlist have unseen stories.
+## Using it
 
-## Features
+Two icons sit beside the **New message** button in your inbox:
 
-- **Completely separate add-on:** Leaves `Instagram Ameliorated (Mobile)` untouched so it can continue auto-updating from Greasy Fork.
-- **Zero background polling:** Makes zero custom API requests, runs no background timers, and keeps zero `fetch`/`XHR` hooks active during normal browsing.
-- **Manual, passive capture:** Only inspects Instagram's own story-tray JSON (`xdt_api__v1__feed__reels_tray` / `latest_reel_media`) when you explicitly tap **↻**.
-- **Feed-shielded checks:** Covers the Home page with a dark overlay while checking so you never see posts or Reels.
-- **Mobile-friendly & lean:** Uses the Navigation API (`window.navigation`) and a shallow `document.body` observer (no `subtree: true`) on normal pages to minimize CPU and battery usage on Android.
-- **Safe links:** Tapping a username in the popup opens their profile page rather than auto-advancing through random stories.
+- **Ring:** opens your watchlist. A red number shows how many people have a Story you haven't seen.
+- **Refresh:** checks now. You stay in your DMs, and a short message shows the result. An orange dot means the last check failed. Open the ring to see why.
 
-## Requirements
+In the popup:
 
-- **Browser:** Any browser supporting the Navigation API (tested for **Vivaldi for Android** with extension support).
-- **Userscript Manager:** [Violentmonkey](https://violentmonkey.github.io/) (MV3 builds on Chromium require **Allow User Scripts** enabled under Manage Extensions → Violentmonkey → Details).
-- **Companion Script:** `Instagram Ameliorated (Mobile)` from Greasy Fork.
+- **Edit** adds or removes people. You can paste a username, a profile link or a whole list.
+- Tapping a person opens their profile, not the Stories viewer.
+- **Copy list** makes a backup of your watchlist.
 
-## Installation & Setup
+Violentmonkey's own menu has three more commands: check now, open the watchlist, and add or remove the profile you are viewing.
 
-1. Install the script (`ig-story-watchlist-addon.user.js`) in Violentmonkey.
-2. Edit the `WATCHLIST` array near the top of the script with the usernames you want to track (case-insensitive, with or without `@`):
-   ```javascript
-   const WATCHLIST = [
-     "friend_one",
-     "friend_two",
-   ];
-   ```
-3. In Violentmonkey's dashboard, **drag `IG Story Watchlist Add-on` ABOVE `Instagram Ameliorated (Mobile)`**. This ensures the add-on's Navigation API listener registers before the main script redirects `/` to `/direct/inbox/`.
-4. Open Instagram DMs (`/direct/inbox/`). You should see a small **Stories | ↻** pill in the bottom-right corner.
+## Installing
 
-## Troubleshooting
+You need [Violentmonkey](https://violentmonkey.github.io/) in a recent Chromium browser. It is made for Vivaldi on Android. If your browser shows an **Allow User Scripts** switch in Violentmonkey's extension details, turn it on.
 
-Tap **Stories** to view the status line if an orange `!` badge appears:
+1. **Coming from v1?** Copy the names out of the `WATCHLIST` in your old script first, because installing v2 replaces it.
+2. Open [the script](https://raw.githubusercontent.com/Nikour9/ameliorated-stories/main/ig-story-watchlist.user.js) and confirm the install.
+3. Open your Instagram inbox, tap the ring and add people. You can paste the old `WATCHLIST` lines as they are.
 
-- **`Redirect ran before this add-on`:** Make sure this script is ordered **above** `Instagram Ameliorated (Mobile)` in Violentmonkey, and confirm **Allow User Scripts** is turned on in extension details.
-- **`No story tray data detected`:** Instagram may have skipped sending the tray payload on that load or updated its JSON structure. The script automatically returns to DMs after 9 seconds so you won't get stuck on Home.
-- **`This browser lacks the Navigation API`:** Update your browser to a version that supports `window.navigation`.
+Script order in Violentmonkey does not matter. Updates keep your watchlist, but uninstalling deletes it.
 
-## Limitations & Safety Notes
+## How it works
 
-- **Stories only:** Because the Home feed is ranked and paginated, new **Posts** are not reliably included in a single tray load. For regular posts from must-see accounts, use Instagram's native per-account notification bell on the mobile app.
-- **Use responsibly:** This script only reads data your browser naturally loads when you tap **↻**, mimicking a normal visit to Home followed by returning to DMs. Avoid tapping **↻** rapidly back-to-back.
-- **Disclaimer:** This project is an unofficial personal utility and is not affiliated with Meta or Instagram. Use at your own risk.
+A check downloads the Home page once in the background and reads the story list inside it. The page is never displayed and its scripts never run. Only the results for people on your watchlist are kept.
+
+## Safety
+
+- **One request per tap.** Checks are never automatic and never retried.
+- **Limits.** At least one minute between checks, and at most 10 an hour.
+- **It backs off.** If Instagram says to slow down or refuses a check, checks pause for an hour, then longer each time. If Instagram wants you to confirm something about your account, checks stop until you resume them.
+- **It only reads.** It never likes, follows, messages or marks Stories as seen. It never reads your cookies, and it never uses or saves the login tokens inside the page.
+- **Your list stays private.** It is stored inside Violentmonkey, where Instagram's scripts can't read it, and never in this repository.
+
+Tests check these rules on every change.
+
+This is an unofficial tool, not connected to Meta. Instagram can tell a background request from a normal page visit, and automated access may be against its terms. The limits above keep use light, but no tool like this is risk-free.
+
+## Limits
+
+- Results are as old as your last check. Stories drop off after 24 hours, and opening someone's Stories in the same browser clears them.
+- It covers Stories only, not posts.
+- If Instagram changes its Home page, checks will say so instead of showing "No story". Tap **Copy report** and [open an issue](https://github.com/Nikour9/ameliorated-stories/issues). The report contains no usernames.
+
+## Development
+
+```
+npm install
+npx playwright-core install chromium-headless-shell
+npm test
+```
+
+`npm run test:fast` skips the browser tests. Set `COMPANION_SCRIPT` to a downloaded copy of Instagram Ameliorated to test against the real one. To release, raise the version in both the script header and `VERSION`.
 
 ## License
 
-GPL-3.0 (compatible with `Instagram Ameliorated (Mobile)`).
+[GPL-3.0](LICENSE)
