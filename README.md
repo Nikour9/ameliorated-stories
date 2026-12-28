@@ -18,6 +18,7 @@ In the popup:
 - **Edit** adds or removes people. You can paste a username, a profile link or a whole list.
 - Tapping someone's **ring** opens their Stories. This counts as a normal view, so they can see that you watched.
 - Tapping anywhere else on the row opens their profile.
+- A ring ignores taps for a moment after the list moves, to help you avoid opening the wrong person's Stories.
 - **Copy list** makes a backup of your watchlist.
 - **Check when I open my DMs** turns on automatic checks. It is off to begin with.
 
@@ -56,7 +57,7 @@ This is an unofficial tool, not connected to Meta. Instagram can tell a backgrou
 ## Limits
 
 - Results are as old as your last check. Stories drop off after 24 hours, and opening someone's Stories in the same browser clears them.
-- It covers Stories only, not posts.
+- It covers Stories only, not posts, and only people you follow. Anyone else always shows "No story".
 - If Instagram changes its Home page, checks will say so instead of showing "No story". Tap **Copy report** and [open an issue](https://github.com/Nikour9/ameliorated-stories/issues). The report contains no usernames.
 
 ## Development

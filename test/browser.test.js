@@ -150,6 +150,116 @@ describe('in the browser', { concurrency: 6 }, () => {
     await t.done();
   });
 
+  test('ignores a ring tap when the list has only just moved', async () => {
+    const t = await open({
+      saved: { watchlist: ['ana', 'ben'], result: goodResult() },
+      home: () => ({ body: homeHtml([reel('ana', ago(3), 0), reel('ben', ago(1), 0)]) }),
+    });
+    await t.ring.tap();
+    // Tap the top ring in the same moment that ben takes ana's place there.
+    await t.panel.evaluate((panel) => { window.guarded = new Promise((resolve) => {
+      new MutationObserver((_, observer) => {
+        const top = panel.querySelector('.story');
+        if (!top.href.includes('/ben/')) return;
+        observer.disconnect();
+        const click = new MouseEvent('click', { bubbles: true, cancelable: true });
+        resolve(!top.dispatchEvent(click));
+      }).observe(panel, { childList: true, subtree: true });
+    }); });
+    await t.panel.getByRole('button', { name: 'Check now' }).tap();
+    assert.equal(await t.page.evaluate(() => window.guarded), true);
+    assert.equal(t.page.url(), INBOX);
+    await t.page.waitForTimeout(800);
+    await t.panel.getByRole('link', { name: "Watch ben's Stories" }).tap();
+    await t.page.waitForURL('https://www.instagram.com/stories/ben/');
+    await t.done();
+  });
+
+  test('a long list scrolls, even on a page where Ameliorated blocks scrolling', async () => {
+    const t = await open({ url: 'https://www.instagram.com/dora/', saved: { watchlist: Array.from({ length: 40 }, (_, i) => `p_${i}`), result: goodResult() } });
+    await t.page.evaluate(() => {
+      document.body.append(document.createElement('video'));
+      addEventListener('touchmove', (e) => { if (document.querySelector('video')) e.preventDefault(); }, { passive: false });
+      window.menu['Open story watchlist']();
+    });
+    await t.panel.waitFor();
+    const cdp = await t.page.context().newCDPSession(t.page);
+    const touch = (type, y) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: y ? [{ x: 180, y }] : [] });
+    await touch('touchStart', 500);
+    for (let y = 480; y >= 260; y -= 20) await touch('touchMove', y);
+    await touch('touchEnd');
+    await t.page.waitForTimeout(300);
+    assert.ok(await t.panel.evaluate((p) => p.scrollTop) > 50);
+    await t.done();
+  });
+
+  test('the popup stays open when the icons find their place, then they move there', async () => {
+    const t = await open({ header: '<header id="late"></header>', saved: { watchlist: ['ana'] } });
+    await t.page.evaluate(() => window.menu['Open story watchlist']());
+    await t.panel.waitFor();
+    await t.page.evaluate((html) => { document.getElementById('late').outerHTML = html; }, HEADER);
+    await t.page.waitForTimeout(800);
+    assert.equal(await t.panel.isVisible(), true);
+    await t.panel.getByRole('button', { name: 'Close' }).tap();
+    await t.ring.waitFor();
+    assert.equal(await t.page.locator('.bar.floating').count(), 0);
+    await t.done();
+  });
+
+  test('a restored copy of the inbox reloads, so it cannot use old limits', async () => {
+    const t = await open({ saved: { watchlist: ['ana'] } });
+    await t.ring.waitFor();
+    const restore = () => t.page.evaluate(() => { window.old = true; dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })); });
+    await Promise.all([t.page.waitForEvent('load'), restore()]);
+    assert.equal(await t.page.evaluate(() => window.old), undefined);
+    // Other pages are left alone until you go to the inbox, and don't check.
+    await t.page.goto('https://www.instagram.com/direct/t/123/');
+    await restore();
+    await t.page.evaluate(() => window.menu['Check stories now']());
+    await t.toast.getByText('Refresh this page first').waitFor();
+    assert.equal(t.homeRequests.length, 0);
+    await Promise.all([t.page.waitForEvent('load'), t.page.evaluate((u) => history.pushState({}, '', u), INBOX)]);
+    assert.equal(await t.page.evaluate(() => window.old), undefined);
+    await t.done();
+  });
+
+  test('leaving during a check is not reported as a problem', async () => {
+    const t = await open({ saved: { watchlist: ['ana'] }, home: () => new Promise((r) => setTimeout(r, 2000, { body: homeHtml([]) })) });
+    await t.refresh.tap();
+    await t.page.waitForTimeout(300);
+    await t.page.goto('https://www.instagram.com/ana/');
+    assert.equal(await t.get('problem'), null);
+    await t.done();
+  });
+
+  test('a refusal counts even when the rest of the answer is lost', async () => {
+    const t = await open({ saved: { watchlist: ['ana'] } });
+    await t.page.evaluate(() => {
+      window.fetch = async () => ({ ok: false, status: 429, url: 'https://www.instagram.com/', headers: new Headers(), text: () => Promise.reject(new TypeError('lost')) });
+    });
+    await t.refresh.tap();
+    await t.toast.getByText('asked to slow down').waitFor();
+    assert.ok((await t.get('gate')).lockUntil > Date.now());
+    await t.done();
+  });
+
+  test('a pause always shows its reason and the way out', async () => {
+    const t = await open({ saved: { watchlist: ['ana'], gate: { confirm: true } } });
+    await t.page.context().setOffline(true);
+    await t.refresh.tap();
+    await t.panel.getByRole('button', { name: /resume checks/ }).tap();
+    assert.equal((await t.get('gate')).confirm, false);
+    await t.done();
+  });
+
+  test('says who has Stories when Instagram leaves out what you have seen', async () => {
+    const { seen, ...unknown } = reel('ana', ago(1), 0);
+    const t = await open({ saved: { watchlist: ['ana'] }, home: () => ({ body: homeHtml([unknown]) }) });
+    await t.refresh.tap();
+    await t.toast.getByText('Stories: @ana').waitFor();
+    await t.done();
+  });
+
   test('says when the next automatic check can happen', async () => {
     const t = await open({ saved: { watchlist: ['ana'], auto: { on: true }, gate: { last: Date.now() - 60_000 } } });
     await t.ring.tap();
