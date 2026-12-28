@@ -24,7 +24,7 @@ test('only starts a check from a tap, a menu command or the limited automatic ch
   assert.ok(uses.some((l) => l.startsWith('async function runCheck(')));
   assert.ok(uses.includes('if (canAutoCheck()) runCheck({ automatic: true });'));
   assert.equal(uses.filter((l) => /onclick:/.test(l)).length, 2);
-  assert.ok(uses.some((l) => l.startsWith("GM_registerMenuCommand('Check stories now'")));
+  assert.ok(uses.some((l) => l === "menuCommand('Check stories now', runCheck);"));
   assert.doesNotMatch(code, /setInterval/);
 });
 
@@ -37,9 +37,16 @@ test('automatic checks keep their limits', () => {
 
 test('never touches cookies, tokens, navigation or unsafe HTML', () => {
   for (const banned of [/document\.cookie/, /csrf/i, /fb_dtsg/, /innerHTML/, /insertAdjacentHTML/, /\beval\(/, /new Function/,
-    /unsafeWindow/, /location\.(assign|replace|reload)/, /location(\.href)? =/, /localStorage\.setItem/]) {
+    /unsafeWindow/, /location\.(assign|replace)/, /location(\.href)? =/, /localStorage\.setItem/]) {
     assert.doesNotMatch(code, banned);
   }
+});
+
+test('reloads only an inbox that was restored from a frozen copy', () => {
+  assert.equal(code.match(/reload\(/g).length, 1);
+  assert.match(code, /if \(restored && isInbox\(\)\) \{\s+location\.reload\(\);/);
+  assert.match(code, /if \(!event\.persisted\) return;\s+restored = true;/);
+  assert.equal(code.match(/restored = true/g).length, 1);
 });
 
 test('loads no pictures, which would show Instagram who is on the list', () => {

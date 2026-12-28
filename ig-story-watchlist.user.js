@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Story Watchlist Add-on (for Instagram Ameliorated)
 // @namespace    local.ig.story.watchlist.addon
-// @version      2.3.0
+// @version      2.3.1
 // @description  Check from your DMs whether a short list of people have new Stories, without opening the Home feed.
 // @author       Nikour9
 // @license      GPL-3.0
@@ -33,7 +33,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '2.3.0';
+  const VERSION = '2.3.1';
   const MINUTE = 60 * 1000;
   const HOUR = 60 * MINUTE;
   const DAY = 24 * HOUR;
@@ -48,6 +48,7 @@
   const FETCH_TIMEOUT = 30 * 1000;
   const PLACE_DELAY = 300;         // how often page changes may trigger a look at the header
   const FLOAT_AFTER = 6 * 1000;    // no "New message" button by then: float instead
+  const TAP_GUARD = 700;           // ignore taps on a ring this soon after the list moved
   const MAX_REMOVALS = 5;          // Instagram keeps removing the icons: float instead
 
   // ---------------------------------------------------------------------------
@@ -59,7 +60,7 @@
   // First path segments that are Instagram pages, not people.
   const NOT_PEOPLE = new Set([
     'about', 'accounts', 'api', 'archive', 'auth_platform', 'challenge', 'direct', 'explore',
-    'highlights', 'legal', 'notifications', 'p', 'reel', 'reels', 'stories', 'tv', 'web', 'your_activity',
+    'highlights', 'legal', 'notifications', 'p', 'reel', 'reels', 'share', 'stories', 'tv', 'web', 'your_activity',
   ]);
 
   const isPerson = (name) => USERNAME_RE.test(name) && !NOT_PEOPLE.has(name);
@@ -73,7 +74,7 @@
     for (const token of tokens) {
       const raw = token.trim();
       if (!raw) continue;
-      const link = /instagram\.com\/(?:stories\/)?([^/?#]+)/i.exec(raw);
+      const link = /instagram\.com\/(?:stories\/|_u\/)?([^/?#]+)/i.exec(raw);
       const name = (link ? link[1] : raw).replace(/^@/, '').toLowerCase();
       if (isPerson(name)) names.add(name);
       else rejected.push(raw);
@@ -82,7 +83,7 @@
   }
 
   function profileFromPath(pathname) {
-    const m = /^\/([^/]+)\/?$/.exec(pathname);
+    const m = /^\/([^/]+)(?:\/(?:reels|tagged|reposts))?\/?$/.exec(pathname);
     const name = m ? m[1].toLowerCase() : '';
     return isPerson(name) ? name : null;
   }
@@ -134,7 +135,7 @@
   // Keeps only watched accounts. Everyone else in the list is counted, then forgotten.
   function readTray(items, watchlist) {
     const watched = new Set(watchlist);
-    const stories = {};
+    const stories = [];
     const everyone = new Set();
     for (const item of items) {
       const name = item?.user?.username;
@@ -143,15 +144,15 @@
       everyone.add(key);
       const latest = (Number(item.latest_reel_media) || 0) * 1000;
       if (!watched.has(key) || !latest) continue;
-      stories[key] = {
+      stories.push([key, {
         latest,
         seen: 'seen' in item ? (Number(item.seen) || 0) * 1000 : null,
         muted: Boolean(item.muted),
         count: Number.isInteger(item.media_count) && item.media_count > 0 ? item.media_count : null,
         closeFriends: item.has_besties_media === true,
-      };
+      }]);
     }
-    return { total: everyone.size, stories };
+    return { total: everyone.size, stories: Object.fromEntries(stories) };
   }
 
   function pageKind(url) {
@@ -257,14 +258,17 @@
     return auto.on && AUTO_STOPPERS.includes(code) ? { ...auto, on: false, stoppedBy: code } : auto;
   }
 
+  // Plain lookups would find built-in properties for a username like "constructor".
+  const own = (object, key) => (object && Object.hasOwn(object, key) ? object[key] : undefined);
+
   // What to show for one person: new | has | opened | seen | none | unchecked.
   function storyStatus(name, { result, opened }, now) {
     if (!result?.checked?.includes(name)) return { kind: 'unchecked' };
-    const story = result.stories?.[name];
+    const story = own(result.stories, name);
     if (!story || now - story.latest >= DAY) return { kind: 'none' };
     const { latest, seen, muted, count, closeFriends } = story;
     const details = { latest, muted, count, closeFriends };
-    if ((opened?.[name] || 0) >= latest) return { kind: 'opened', ...details };
+    if ((own(opened, name) || 0) >= latest) return { kind: 'opened', ...details };
     if (seen === null) return { kind: 'has', ...details };
     return { kind: latest > seen ? 'new' : 'seen', ...details };
   }
@@ -302,7 +306,8 @@
 
   function formatWait(ms) {
     const seconds = Math.max(1, Math.ceil(ms / 1000));
-    return seconds < 100 ? `${seconds}s` : `${Math.ceil(seconds / 60)} min`;
+    if (seconds < 100) return `${seconds}s`;
+    return seconds <= 90 * 60 ? `${Math.ceil(seconds / 60)} min` : `${Math.ceil(seconds / 3600)} hours`;
   }
 
   if (typeof module === 'object' && module && module.exports) {
@@ -366,14 +371,14 @@
       openPanel();
       return;
     }
-    if (navigator.onLine === false) {
-      finishWithProblem('offline');
-      return;
-    }
     const startedAt = Date.now();
     const gate = getGate();
     if (!gateStatus(gate, startedAt).open) {
       openPanel();
+      return;
+    }
+    if (navigator.onLine === false) {
+      finishWithProblem('offline');
       return;
     }
     // Counted before the request, so a crash or a closed tab can't skip the limits.
@@ -401,7 +406,8 @@
         signal: running.signal,
       });
       retryAfter = Number(response.headers.get('retry-after')) || 0;
-      const html = await response.text();
+      // A refusal counts even if the rest of the page never arrives.
+      const html = response.ok ? await response.text() : '';
       // Read the watchlist now: it may have been edited while the page was loading.
       outcome = readHome({ status: response.status, url: response.url, html }, getWatchlist());
     } catch {
@@ -429,10 +435,12 @@
     GM_setValue('problem', null);
     render();
     if (!automatic && !panel.matches(':popover-open')) {
-      const fresh = listStatuses(checked, getStories(), now).filter((s) => s.kind === 'new');
-      const names = fresh.slice(0, 3).map((s) => `@${s.name}`).join(', ');
-      const more = fresh.length > 3 ? ` and ${fresh.length - 3} more` : '';
-      showToast(fresh.length ? `New: ${names}${more}` : 'No new stories from your list');
+      const statuses = listStatuses(checked, getStories(), now);
+      const fresh = statuses.filter((s) => s.kind === 'new');
+      const found = fresh.length ? fresh : statuses.filter((s) => s.kind === 'has'); // "has": Instagram didn't say if you saw it
+      const names = found.slice(0, 3).map((s) => `@${s.name}`).join(', ');
+      const more = found.length > 3 ? ` and ${found.length - 3} more` : '';
+      showToast(found.length ? `${fresh.length ? 'New' : 'Stories'}: ${names}${more}` : 'No new stories from your list');
     }
   }
 
@@ -521,6 +529,7 @@
     .text-btn { min-height: 40px; padding: 0 10px; color: var(--blue); font-weight: 600; }
     .close { width: 40px; height: 40px; font-size: 22px; line-height: 1; color: var(--dim); }
     .notice { margin-bottom: 10px; padding: 8px 10px; border-radius: 10px; background: var(--warn-bg); color: var(--warn-fg); }
+    .notice { white-space: pre-line; overflow-wrap: anywhere; user-select: text; }
     .notice.info { background: var(--soft); color: var(--fg); }
     .notice button { display: block; min-height: 36px; font-weight: 650; text-decoration: underline; }
     form { display: flex; gap: 8px; margin-bottom: 10px; }
@@ -531,7 +540,7 @@
     ul { list-style: none; margin: 0 0 8px; padding: 0; }
     li { border-top: 1px solid var(--line); }
     li:first-child { border-top: 0; }
-    .row { display: flex; align-items: center; gap: 10px; min-height: 52px; color: inherit; text-decoration: none; }
+    .row { display: flex; align-items: center; gap: 10px; min-height: 52px; }
     .profile { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; min-height: 52px; color: inherit; text-decoration: none; }
     .story { flex: none; display: grid; place-items: center; width: 44px; height: 52px; margin-left: -2px; text-decoration: none; -webkit-tap-highlight-color: transparent; }
     .story:active .face { transform: scale(.92); }
@@ -592,6 +601,8 @@
   let editing = false;
   let flash = null;      // one-off message: { text, action?: { label, run } }
   let tickTimer = 0;
+  let shownList = '';
+  let listMovedAt = 0;
   let toastTimer = 0;
 
   const badge = h('span', { className: 'badge', hidden: true });
@@ -609,7 +620,7 @@
   });
   input.setAttribute('autocorrect', 'off');
   const form = h('form', { onsubmit: onAdd }, input, h('button', { type: 'submit', className: 'text-btn' }, 'Add'));
-  const hint = h('p', { className: 'hint' }, 'Add the people whose Stories you want to know about. The list stays on this device.');
+  const hint = h('p', { className: 'hint' }, 'Add the people whose Stories you want to know about. It only works for people you follow. The list stays on this device.');
   const list = h('ul');
   const meta = h('p', { className: 'meta' });
   const checkButton = h('button', { type: 'button', className: 'check', onclick: () => (running ? running.abort() : runCheck()) });
@@ -632,8 +643,9 @@
   sheet.replaceSync(CSS);
   shadow.adoptedStyleSheets = [sheet];
   shadow.append(root);
-  // Keep taps and typing inside our UI away from Instagram's own handlers and shortcuts.
-  for (const type of ['click', 'pointerdown', 'mousedown', 'touchstart', 'keydown', 'keypress', 'keyup']) {
+  // Keep taps and typing inside our UI away from Instagram's own handlers and shortcuts, and scrolling away
+  // from Ameliorated, which blocks it on pages with a video.
+  for (const type of ['click', 'pointerdown', 'mousedown', 'touchstart', 'touchmove', 'wheel', 'keydown', 'keypress', 'keyup']) {
     host.addEventListener(type, (event) => event.stopPropagation(), { passive: true });
   }
 
@@ -642,9 +654,12 @@
     const watchlist = getWatchlist();
     const statuses = listStatuses(watchlist, getStories(), now);
     const fresh = statuses.filter((s) => s.kind === 'new').length;
-    const problem = read('problem', null);
+    // Paused checks must always come with the button that resumes them.
+    const problem = getGate().confirm ? { code: 'challenge' } : read('problem', null);
     const result = read('result', null);
     const showForm = editing || !watchlist.length;
+
+    const listTop = list.offsetTop;
 
     badge.hidden = !fresh;
     badge.textContent = fresh > 9 ? '9+' : String(fresh);
@@ -665,6 +680,9 @@
     renderNotice(problem);
     list.replaceChildren(...statuses.map((s) => (editing ? editRow(s) : statusRow(s, now))));
     list.hidden = !watchlist.length;
+    const nowShown = statuses.map((s) => s.name + (s.latest ? '*' : '')).join();
+    if (panel.matches(':popover-open') && (nowShown !== shownList || list.offsetTop !== listTop)) listMovedAt = now;
+    shownList = nowShown;
     meta.hidden = !result;
     if (result) {
       meta.textContent = `Checked ${formatAgo(result.at, now)}. ${result.total} ${result.total === 1 ? 'account' : 'accounts'} had Stories.`;
@@ -708,7 +726,8 @@
   }
 
   // The ring opens Stories only when there are some. Watching shows up in that person's viewers list,
-  // so there is a gap between the two links and everything else in the row opens the profile.
+  // so there is a gap between the two links, everything else in the row opens the profile, and a tap is ignored
+  // when the list has only just moved: it may have been meant for someone else.
   function statusRow({ name, kind, latest, muted, count, closeFriends }, now) {
     const age = latest ? formatAgo(latest, now) : '';
     const text = {
@@ -719,11 +738,15 @@
     const left = kind === 'new' || kind === 'has' ? formatLeft(latest, now) : null;
     return h('li', { className: `${kind}${closeFriends ? ' close-friends' : ''}` },
       h('div', { className: 'row' },
-        latest ? h('a', { className: 'story', href: `${HOME_URL}stories/${name}/`, 'aria-label': `Watch ${name}'s Stories` }, face(name)) : null,
+        latest ? h('a', { className: 'story', href: `${HOME_URL}stories/${name}/`, 'aria-label': `Watch ${name}'s Stories`, onclick: ignoreIfMoved }, face(name)) : null,
         h('a', { className: 'profile', href: `${HOME_URL}${name}/` },
           latest ? null : face(name),
           h('span', { className: 'who' }, `@${name}`, details ? h('small', {}, details) : null),
           h('span', { className: 'state' }, text, left ? h('small', { className: 'soon' }, `Ends in ${left}`) : null))));
+  }
+
+  function ignoreIfMoved(event) {
+    if (Date.now() - listMovedAt < TAP_GUARD) event.preventDefault();
   }
 
   function editRow({ name }) {
@@ -759,8 +782,9 @@
     const current = getWatchlist();
     const added = names.filter((n) => !current.includes(n));
     if (added.length) GM_setValue('watchlist', [...current, ...added]);
-    if (rejected.length) flash = { text: `Not a username: ${rejected.slice(0, 3).join(', ')}`, warning: true };
-    else if (added.length) flash = { text: added.length === 1 ? `Added @${added[0]}.` : `Added ${added.length} people.` };
+    const addedText = added.length === 1 ? `Added @${added[0]}.` : `Added ${added.length} people.`;
+    if (rejected.length) flash = { text: `${added.length ? `${addedText} ` : ''}Not a username: ${rejected.slice(0, 3).join(', ')}`, warning: true };
+    else if (added.length) flash = { text: addedText };
     else if (names.length) flash = { text: 'Already on your list.' };
     else return;
     input.value = rejected.join(' ');
@@ -886,6 +910,7 @@
     clearTimeout(placeTimer);
     placeTimer = 0;
     if (!isInbox()) return;
+    if (host.isConnected && popupOpen()) return; // moving it would close the popup, so wait for that
     const floating = bar.classList.contains('floating');
     if (host.isConnected && !bar.hidden && !floating) return;
 
@@ -931,11 +956,23 @@
     document.body.append(host);
   }
 
+  const popupOpen = () => panel.matches(':popover-open') || toast.matches(':popover-open');
+
   function removeIfUnused() {
-    if (bar.hidden && !panel.matches(':popover-open') && !toast.matches(':popover-open')) host.remove();
+    if (popupOpen()) return;
+    if (bar.hidden) host.remove();
+    if (isInbox()) schedulePlace();
   }
 
+  // Going back can bring up a frozen copy of the page. Violentmonkey doesn't tell it what changed meanwhile, so it
+  // could miss a pause or undo an edit. A frozen inbox reloads, as it would have without the copy.
+  let restored = false;
+
   function onRoute() {
+    if (restored && isInbox()) {
+      location.reload();
+      return;
+    }
     const owner = storyOwnerFromPath(location.pathname);
     if (owner && getWatchlist().includes(owner)) {
       GM_setValue('opened', { ...read('opened', {}), [owner]: Date.now() });
@@ -978,9 +1015,11 @@
   // ---------------------------------------------------------------------------
 
   removeV1Data();
-  GM_registerMenuCommand('Check stories now', runCheck);
-  GM_registerMenuCommand('Open story watchlist', openPanel);
-  GM_registerMenuCommand('Add or remove this profile', toggleThisProfile);
+  const menuCommand = (label, run) =>
+    GM_registerMenuCommand(label, () => (restored ? showToast('Refresh this page first, then try again.') : run()));
+  menuCommand('Check stories now', runCheck);
+  menuCommand('Open story watchlist', openPanel);
+  menuCommand('Add or remove this profile', toggleThisProfile);
   for (const key of ['watchlist', 'result', 'opened', 'problem', 'gate', 'auto']) {
     GM_addValueChangeListener(key, (_name, _old, _new, remote) => remote && render()); // changed in another tab
   }
@@ -991,12 +1030,11 @@
     if (!document.hidden && host.isConnected) render();
     considerAutoCheck(); // leaving the tab or app cancels one that is still waiting
   });
-  // Back/forward can restore a frozen copy of the page.
   window.addEventListener('pageshow', (event) => {
     if (!event.persisted) return;
+    restored = true;
     onRoute();
-    render();
-    considerAutoCheck();
   });
+  window.addEventListener('pagehide', () => running?.abort()); // leaving is not a connection problem
   onRoute();
 })();

@@ -14,6 +14,8 @@ test('usernames: accepts names, links, lists and pasted v1 code', () => {
   assert.deepEqual(names('ana, ben;c.d_e\nana'), ['ana', 'ben', 'c.d_e']);
   assert.deepEqual(names('https://www.instagram.com/Ana/?igsh=abc'), ['ana']);
   assert.deepEqual(names('instagram.com/stories/ben/123'), ['ben']);
+  assert.deepEqual(names('https://www.instagram.com/_u/ana'), ['ana']);
+  assert.deepEqual(names('https://www.instagram.com/share/BAxyz'), []);
   assert.deepEqual(names('const WATCHLIST = [\n  "ana",\n  "@ben",\n];'), ['ana', 'ben']);
 });
 
@@ -25,6 +27,8 @@ test('usernames: rejects what cannot be a person', () => {
 
 test('paths: tells profiles and stories from Instagram pages', () => {
   assert.equal(rules.profileFromPath('/Ana/'), 'ana');
+  assert.equal(rules.profileFromPath('/ana/reels/'), 'ana');
+  assert.equal(rules.profileFromPath('/ana/p/123/'), null);
   assert.equal(rules.profileFromPath('/explore/'), null);
   assert.equal(rules.profileFromPath('/'), null);
   assert.equal(rules.storyOwnerFromPath('/stories/ana/123/'), 'ana');
@@ -158,6 +162,14 @@ test('status: covers every state, and stories expire after 24 hours', () => {
   assert.equal(rules.storyStatus('new', { result: null, opened: {} }, NOW).kind, 'unchecked');
 });
 
+test('status: usernames that are also built-in property names work', () => {
+  const names = ['constructor', '__proto__'];
+  const kinds = (result) => names.map((n) => rules.storyStatus(n, { result: { checked: names, ...result }, opened: {} }, NOW).kind);
+  assert.deepEqual(kinds({ stories: {} }), ['none', 'none']);
+  const { stories } = rules.readTray(names.map((n) => reel(n, NOW / 1000 - 60, 0)), names);
+  assert.deepEqual(kinds({ stories: JSON.parse(JSON.stringify(stories)) }), ['new', 'new']);
+});
+
 test('status: new people come first, most recent on top', () => {
   const result = { checked: ['a', 'b', 'c'], stories: { b: { latest: NOW - HOUR, seen: 0 }, c: { latest: NOW - MIN, seen: 0 } } };
   assert.deepEqual(rules.listStatuses(['a', 'b', 'c'], { result, opened: {} }, NOW).map((s) => s.name), ['c', 'b', 'a']);
@@ -179,5 +191,6 @@ test('times read naturally', () => {
   assert.equal(rules.formatAgo(NOW - 119 * MIN, NOW), '1h ago');
   assert.equal(rules.formatWait(42_100), '43s');
   assert.equal(rules.formatWait(HOUR), '60 min');
+  assert.equal(rules.formatWait(DAY), '24 hours');
 });
 
