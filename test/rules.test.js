@@ -36,8 +36,18 @@ test('home: reads the list and forgets everyone not watched', () => {
   const out = read(homeHtml([reel('Ana', 200, 100), reel('stranger', 300, 0)]));
   assert.equal(out.code, 'ok');
   assert.equal(out.total, 2);
-  assert.deepEqual(out.stories, { ana: { latest: 200_000, seen: 100_000, muted: false } });
+  assert.deepEqual(out.stories, { ana: { latest: 200_000, seen: 100_000, muted: false, count: null, closeFriends: false } });
   assert.doesNotMatch(JSON.stringify(out), /stranger/);
+});
+
+test('home: reads story counts and Close Friends, and reports whether Instagram sends them', () => {
+  const out = read(homeHtml([reel('ana', 200, 0, { media_count: 3, has_besties_media: true }), reel('ben', 200, 0, { media_count: 'x' })]));
+  assert.equal(out.stories.ana.count, 3);
+  assert.equal(out.stories.ana.closeFriends, true);
+  assert.equal(out.stories.ben.count, null);
+  assert.deepEqual([out.facts.counts, out.facts.closeFriends], [true, true]);
+  const plain = read(homeHtml([reel('ana', 200, 0)]));
+  assert.deepEqual([plain.facts.counts, plain.facts.closeFriends], [false, false]);
 });
 
 test('home: an empty list is fine, a missing one is a problem', () => {
@@ -115,6 +125,16 @@ test('automatic: at most 6 a day, and never while checks are paused', () => {
   assert.equal(rules.autoDue({ on: true }, { lockUntil: NOW + HOUR }, null, NOW), false);
 });
 
+test('automatic: says when the next one can happen', () => {
+  const next = (auto, gate, result = null) => rules.autoNextAt(auto, gate, result, NOW);
+  assert.ok(next({ on: true }, {}) <= NOW);
+  assert.equal(next({ on: true }, { last: NOW - HOUR }), NOW + 2 * HOUR);
+  assert.equal(next({ on: true }, { lockUntil: NOW + 5 * HOUR, last: NOW - HOUR }), NOW + 5 * HOUR);
+  assert.equal(next({ on: true }, { confirm: true }), null);
+  const starts = Array.from({ length: 6 }, (_, i) => NOW - (i + 1) * 3.5 * HOUR);
+  assert.equal(next({ on: true, starts }, {}), NOW - 21 * HOUR + DAY);
+});
+
 test('automatic: trouble turns it off, a bad connection does not', () => {
   for (const code of ['rate_limited', 'blocked', 'login', 'challenge', 'no_tray', 'bad_tray']) {
     assert.deepEqual(rules.autoAfter({ on: true, starts: [1] }, code), { on: false, starts: [1], stoppedBy: code });
@@ -143,7 +163,18 @@ test('status: new people come first, most recent on top', () => {
   assert.deepEqual(rules.listStatuses(['a', 'b', 'c'], { result, opened: {} }, NOW).map((s) => s.name), ['c', 'b', 'a']);
 });
 
+test('ends soon: only in the last 3 hours', () => {
+  const left = (ms) => rules.formatLeft(NOW - DAY + ms, NOW);
+  assert.equal(left(3 * HOUR), null);
+  assert.equal(left(3 * HOUR - 1), '2h');
+  assert.equal(left(59 * MIN), '59m');
+  assert.equal(left(1000), '1m');
+  assert.equal(left(0), null);
+});
+
 test('times read naturally', () => {
+  assert.match(rules.formatClock(NOW + DAY, NOW), / tomorrow$/);
+  assert.doesNotMatch(rules.formatClock(NOW, NOW), /tomorrow/);
   assert.equal(rules.formatAgo(NOW - 59 * MIN, NOW), '59m ago');
   assert.equal(rules.formatAgo(NOW - 119 * MIN, NOW), '1h ago');
   assert.equal(rules.formatWait(42_100), '43s');

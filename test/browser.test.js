@@ -106,6 +106,31 @@ describe('in the browser', { concurrency: 6 }, () => {
     await t.done();
   });
 
+  test('shows counts, Close Friends, muted and Stories that end soon', async () => {
+    const t = await open({
+      saved: { watchlist: ['ana', 'ben', 'cy'] },
+      home: () => ({ body: homeHtml([
+        reel('ana', ago(22.5), 0, { media_count: 3, has_besties_media: true }),
+        reel('ben', ago(1), 0, { media_count: 1, muted: true }), reel('cy', ago(22.5), ago(1))]) }),
+    });
+    await t.refresh.tap();
+    await t.badge.waitFor();
+    await t.ring.tap();
+    assert.deepEqual(await t.panel.locator('.row').allInnerTexts().then((r) => r.map((x) => x.replace(/\s+/g, ' '))),
+      ['@ben 1 story, Muted New, 1h ago', '@ana 3 stories, Close Friends New, 22h ago Ends in 1h', '@cy Seen']);
+    assert.equal(await t.panel.locator('.new.close-friends').count(), 1);
+    await t.done();
+  });
+
+  test('says when the next automatic check can happen', async () => {
+    const t = await open({ saved: { watchlist: ['ana'], auto: { on: true }, gate: { last: Date.now() - 60_000 } } });
+    await t.ring.tap();
+    await t.panel.getByText(/Next automatic check after \d+:\d\d/).waitFor();
+    await t.panel.getByRole('switch').tap();
+    await t.panel.getByText('At most every 3 hours').waitFor();
+    await t.done();
+  });
+
   test('nothing is requested until you tap', async () => {
     const t = await open({ saved: { watchlist: ['ana'], result: goodResult() } });
     await t.ring.tap();
